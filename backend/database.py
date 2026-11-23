@@ -157,3 +157,31 @@ def run_schema_migrations():
         if not transfer_tasks:
             # 新表由 Base.metadata.create_all 创建；迁移标记用于已存在的桌面数据库。
             connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (16, CURRENT_TIMESTAMP)")
+        role_material_library=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 17").first()
+        if not role_material_library:
+            columns={column["name"] for column in inspect(engine).get_columns("llm_configs")}
+            for name,definition in {
+                "vision_base_url":"VARCHAR(500) NOT NULL DEFAULT ''",
+                "vision_api_key":"TEXT NOT NULL DEFAULT ''",
+                "vision_model":"VARCHAR(160) NOT NULL DEFAULT ''",
+            }.items():
+                if name not in columns:connection.exec_driver_sql(f"ALTER TABLE llm_configs ADD COLUMN {name} {definition}")
+            columns={column["name"] for column in inspect(engine).get_columns("work_roles")}
+            for name,definition in {
+                "source_kind":"VARCHAR(20) NOT NULL DEFAULT 'source'",
+                "dialogue_examples":"JSON NOT NULL DEFAULT '[]'",
+                "material_dirty":"BOOLEAN NOT NULL DEFAULT 0",
+            }.items():
+                if name not in columns:connection.exec_driver_sql(f"ALTER TABLE work_roles ADD COLUMN {name} {definition}")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (17, CURRENT_TIMESTAMP)")
+        role_material_sets=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 18").first()
+        if not role_material_sets:
+            columns={column["name"] for column in inspect(engine).get_columns("work_roles")}
+            if "material_set_ids" not in columns:connection.exec_driver_sql("ALTER TABLE work_roles ADD COLUMN material_set_ids JSON NOT NULL DEFAULT '[]'")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (18, CURRENT_TIMESTAMP)")
+        role_material_refresh=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 19").first()
+        if not role_material_refresh:
+            columns={column["name"] for column in inspect(engine).get_columns("work_roles")}
+            for name,definition in {"material_memory":"TEXT NOT NULL DEFAULT ''","material_update_status":"VARCHAR(20) NOT NULL DEFAULT 'idle'","material_update_error":"TEXT NOT NULL DEFAULT ''"}.items():
+                if name not in columns:connection.exec_driver_sql(f"ALTER TABLE work_roles ADD COLUMN {name} {definition}")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (19, CURRENT_TIMESTAMP)")

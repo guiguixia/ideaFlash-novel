@@ -7,11 +7,39 @@ from models import ExperienceRoleCard,ExperienceScript,LLMConfig,RagSourceChunk,
 from prompts.experience import render_experience_mood_protocol,render_experience_scene_prompt,render_experience_snapshot_extraction_prompt
 from prompts.historical_question import render_historical_question_resolver_prompt
 from prompts.role_chat import render_role_card_chat_prompt,render_role_chat_memory_summary_prompt
+from prompts.role_material import render_role_material_recognition_prompt
 from prompts.scenario_context import render_scenario_initial_context_analysis_prompt
 from emotions import configured_emotion_states
 from trace import logger
 
+QWEN3_VL_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
+QWEN3_VL_MODEL="qwen3-vl-plus"
+
 def _llm_client(config:LLMConfig):return AsyncOpenAI(api_key=config.api_key,base_url=config.base_url or None,http_client=httpx.AsyncClient(trust_env=False,timeout=httpx.Timeout(90)),max_retries=0)
+def _private_model_log(stage:str,model:str,status:str,error:str=""):
+ """素材链路不得写入图片、原文、Prompt 或模型回复。"""
+ logger.info("PRIVATE_MODEL_EVENT stage=%s model=%s status=%s error=%s",stage,model,status,error[:160])
+async def recognize_role_material_image(config:LLMConfig|None,image:bytes,mime_type:str):
+ if not config or not config.vision_api_key:raise RuntimeError("请先在模型设置中填写图片识文的 DashScope API Key")
+ if mime_type not in {"image/jpeg","image/png","image/webp"}:raise RuntimeError("图片识文仅支持 JPG、PNG 或 WebP")
+ prompt=render_role_material_recognition_prompt()
+ image_url=f"data:{mime_type};base64,{base64.b64encode(image).decode()}"
+ payload={"model":QWEN3_VL_MODEL,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":image_url}},{"type":"text","text":prompt}]}],"temperature":.01,"response_format":{"type":"json_object"}}
+ base_url=QWEN3_VL_BASE_URL
+ endpoint=base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+ _private_model_log("role_material_recognition",QWEN3_VL_MODEL,"started")
+ try:
+  async with httpx.AsyncClient(timeout=httpx.Timeout(120),trust_env=False) as client:
+   response=await client.post(endpoint,headers={"Authorization":f"Bearer {config.vision_api_key}","Content-Type":"application/json"},json=payload);response.raise_for_status();raw=response.json()["choices"][0]["message"]["content"]
+  if isinstance(raw,str):
+   raw=re.sub(r"^```(?:json)?\s*|\s*```$","",raw.strip());data=json.loads(raw)
+  else:data=raw
+  if not isinstance(data,dict) or not isinstance(data.get("messages"),list):raise RuntimeError("图片识文未返回消息列表")
+  _private_model_log("role_material_recognition",QWEN3_VL_MODEL,"succeeded")
+  return data
+ except Exception as exc:
+  _private_model_log("role_material_recognition",QWEN3_VL_MODEL,"failed",exc.__class__.__name__)
+  raise RuntimeError(f"图片识文失败：{exc.__class__.__name__}: {exc}") from exc
 def _model_request_options(config:LLMConfig):
  """按供应商官方 OpenAI 兼容参数关闭可选思考，未知供应商不传扩展字段。"""
  base_url=(config.base_url or "").lower();model=(config.model or "").lower()
@@ -181,22 +209,25 @@ async def _narration_completion(config:LLMConfig,prompt:str,temperature:float,st
   logger.exception("LLM_REQUEST_FAILED stage=%s model=%s",stage,config.model)
   raise
  finally:await client.close()
-async def _narration_stream(config:LLMConfig,prompt:str,temperature:float,stage:str):
+async def _narration_stream(config:LLMConfig,prompt:str,temperature:float,stage:str,private:bool=False):
  client=_llm_client(config)
  chunks=[]
  try:
-  _log_llm_request(stage,config,prompt,temperature,stream=True)
+  if private:_private_model_log(stage,config.model,"started")
+  else:_log_llm_request(stage,config,prompt,temperature,stream=True)
   response=await client.chat.completions.create(model=config.model,messages=[{"role":"user","content":prompt}],temperature=temperature,stream=True,**_model_request_options(config))
   async for item in response:
    content=item.choices[0].delta.content if item.choices else ""
    if content:
     chunks.append(content)
     yield content
- except Exception:
-  logger.exception("LLM_REQUEST_FAILED stage=%s model=%s",stage,config.model)
+ except Exception as exc:
+  if private:_private_model_log(stage,config.model,"failed",exc.__class__.__name__)
+  else:logger.exception("LLM_REQUEST_FAILED stage=%s model=%s",stage,config.model)
   raise
  finally:
-  if chunks:_log_llm_response(stage,config,"".join(chunks))
+  if private:_private_model_log(stage,config.model,"succeeded" if chunks else "empty")
+  elif chunks:_log_llm_response(stage,config,"".join(chunks))
   await client.close()
 def split_source_document(filename:str,content:bytes):
  if filename.lower().endswith(".zip"):
@@ -225,6 +256,23 @@ async def _json_completion(db:Session,prompt:str,temperature:float=.1,stage:str=
   raise
  except Exception as exc:
   logger.exception("LLM_REQUEST_FAILED stage=%s model=%s",stage,config.model)
+  raise RuntimeError(f"大模型调用失败（{config.model}）：{exc.__class__.__name__}: {exc}") from exc
+ finally:await client.close()
+async def private_json_completion(db:Session,prompt:str,temperature:float=.1,stage:str="private_json_completion"):
+ """用于私人素材：只记录调用元数据，不把原文、提示词或输出写入日志。"""
+ config=db.get(LLMConfig,1);_require_narration_config(config)
+ client=_llm_client(config)
+ try:
+  _private_model_log(stage,config.model,"started")
+  result=await client.chat.completions.create(model=config.model,messages=[{"role":"user","content":prompt}],temperature=temperature,response_format={"type":"json_object"},**_model_request_options(config))
+  raw=(result.choices[0].message.content or "").strip()
+  if not raw:raise RuntimeError(f"大模型 {config.model} 未返回内容")
+  data=json.loads(raw)
+  if not isinstance(data,dict):raise RuntimeError(f"大模型 {config.model} 未返回 JSON 对象")
+  _private_model_log(stage,config.model,"succeeded")
+  return data
+ except Exception as exc:
+  _private_model_log(stage,config.model,"failed",exc.__class__.__name__)
   raise RuntimeError(f"大模型调用失败（{config.model}）：{exc.__class__.__name__}: {exc}") from exc
  finally:await client.close()
 EXTRACTION_SCHEMA_VERSION=2
@@ -383,15 +431,18 @@ ROLE_CHAT_SUMMARY_TURNS=10
 async def work_role_chat_reply_stream(db:Session,work:Work,card,history:list[dict],message:str,memory_summary:str="",summary_cursor:int=0,user_setting:str=""):
  config=db.get(LLMConfig,1);_require_narration_config(config)
  player=db.get(UserProfile,1)
- profile={"name":card.name,"aliases":card.aliases or [],"identity":card.identity,"personality":card.personality,"speechStyle":card.speech_style,"appearance":card.appearance,"background":card.background,"memoryChapter":card.memory_chapter}
+ material_role=card.source_kind=="material"
+ profile={"name":card.name,"aliases":card.aliases or [],"identity":card.identity,"personality":card.personality,"speechStyle":card.speech_style,"appearance":card.appearance,"background":card.background,"materialMemory":card.material_memory or "","memoryChapter":card.memory_chapter}
  player_profile={"identity":player.identity,"gender":player.gender,"age":player.age,"description":player.description,"chatSetting":user_setting} if player else {"chatSetting":user_setting}
  recent="\n".join(f"{'用户' if row.get('role')=='user' else card.name}：{row.get('content','')}" for row in history[max(summary_cursor,0):][-ROLE_CHAT_CONTEXT_TURNS*2:])
- rag_query=f"角色：{card.name}\n上下文：\n{recent or '（无）'}\n本轮问题：{message}"
- logger.info("ROLE_CHAT_RAG_REQUEST_BEGIN\nwork_id: %s\nrole: %s\nmemory_chapter: %s\nquery:\n%s\nROLE_CHAT_RAG_REQUEST_END",work.id,card.name,card.memory_chapter,rag_query)
- knowledge=await retrieve_work_role_knowledge(db,work,card.memory_chapter,rag_query,card.name)
- logger.info("ROLE_CHAT_RAG_RESPONSE_BEGIN\nwork_id: %s\nrole: %s\nhits:\n%s\nROLE_CHAT_RAG_RESPONSE_END",work.id,card.name,json.dumps(knowledge,ensure_ascii=False,indent=2))
- prompt=render_role_card_chat_prompt(role_name=card.name,profile_json=json.dumps(profile,ensure_ascii=False),player_profile_json=json.dumps(player_profile,ensure_ascii=False),world_json=json.dumps(work.settings or {},ensure_ascii=False)[:6000],recent_messages=recent,memory_summary=memory_summary,message=message,mood_states_json="[]",dialogue_examples_json="[]",retrieved_knowledge_lines=_retrieved_knowledge_lines(knowledge))
- async for chunk in _narration_stream(config,prompt,.75,"work_role_chat_stream"):yield chunk,config.model
+ knowledge=[]
+ if not material_role:
+  rag_query=f"角色：{card.name}\n上下文：\n{recent or '（无）'}\n本轮问题：{message}"
+  logger.info("ROLE_CHAT_RAG_REQUEST_BEGIN\nwork_id: %s\nrole: %s\nmemory_chapter: %s\nquery:\n%s\nROLE_CHAT_RAG_REQUEST_END",work.id,card.name,card.memory_chapter,rag_query)
+  knowledge=await retrieve_work_role_knowledge(db,work,card.memory_chapter,rag_query,card.name)
+  logger.info("ROLE_CHAT_RAG_RESPONSE_BEGIN\nwork_id: %s\nrole: %s\nhits:\n%s\nROLE_CHAT_RAG_RESPONSE_END",work.id,card.name,json.dumps(knowledge,ensure_ascii=False,indent=2))
+ prompt=render_role_card_chat_prompt(role_name=card.name,profile_json=json.dumps(profile,ensure_ascii=False),player_profile_json=json.dumps(player_profile,ensure_ascii=False),world_json=json.dumps(work.settings or {},ensure_ascii=False)[:6000],recent_messages=recent,memory_summary=memory_summary,message=message,mood_states_json="[]",dialogue_examples_json=json.dumps(card.dialogue_examples or [],ensure_ascii=False),retrieved_knowledge_lines=_retrieved_knowledge_lines(knowledge) if not material_role else "- （这是用户确认的私人素材角色。不得杜撰素材之外的共同经历或事实。）")
+ async for chunk in _narration_stream(config,prompt,.75,"role_material_chat_stream" if material_role else "work_role_chat_stream",private=material_role):yield chunk,config.model
 
 def _select_dialogue_examples(examples:list,limit:int=5):
  """优先覆盖不同来源片段，避免同一场景的对白占满 Prompt。"""
@@ -420,6 +471,7 @@ def _format_role_chat_turns(turns:list[tuple[dict,dict,int]],role_name:str):
 
 async def compact_role_chat_memory(db:Session,chat,card):
  """每满 15 个未压缩成功回合，压缩最早 10 回合，完整 history 仍保留给界面展示。"""
+ if card.source_kind=="material":return
  while True:
   turns=_completed_role_chat_turns(chat.history or [],chat.summary_cursor or 0)
   if len(turns)<ROLE_CHAT_CONTEXT_TURNS:return

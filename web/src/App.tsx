@@ -10,6 +10,7 @@ import {
 import { kernelGet, kernelPatch, kernelPost, kernelUrl } from "./lib/kernel-api";
 import { LibraryHome } from "./LibraryHome";
 import { RuntimeWorkbench } from "./RuntimeWorkbench";
+import { RoleMaterialLibrary } from "./RoleMaterialLibrary";
 
 const message = (error: unknown) =>
   error instanceof Error ? error.message : "操作失败，请重试";
@@ -157,16 +158,19 @@ function SettingsPage({
     [sceneImageModel, setSceneImageModel] = useState("wan2.7-image"),
     [sceneImageApiKey, setSceneImageApiKey] = useState(""),
     [sceneImageApiKeyConfigured, setSceneImageApiKeyConfigured] = useState(false),
+    [visionApiKey, setVisionApiKey] = useState(""),
+    [visionApiKeyConfigured, setVisionApiKeyConfigured] = useState(false),
     [showApiKey, setShowApiKey] = useState(false),
     [showEmbeddingApiKey, setShowEmbeddingApiKey] = useState(false),
     [showRoleImageApiKey, setShowRoleImageApiKey] = useState(false),
     [showSceneImageApiKey, setShowSceneImageApiKey] = useState(false),
-    [activeConfig, setActiveConfig] = useState<"model" | "embedding" | "roleImage" | "sceneImage" | null>(null),
+    [showVisionApiKey, setShowVisionApiKey] = useState(false),
+    [activeConfig, setActiveConfig] = useState<"model" | "embedding" | "roleImage" | "sceneImage" | "vision" | null>(null),
     [notice, setNotice] = useState(""),
     [error, setError] = useState(""),
     [testing, setTesting] = useState(false);
   useEffect(() => {
-    void kernelGet<{ baseUrl: string; model: string; apiKey: string; apiKeyConfigured: boolean; embeddingBaseUrl: string; embeddingModel: string; embeddingApiKey: string; embeddingApiKeyConfigured: boolean; roleImageBaseUrl: string; roleImageModel: string; roleImageApiKey: string; roleImageApiKeyConfigured: boolean; sceneImageBaseUrl: string; sceneImageModel: string; sceneImageApiKey: string; sceneImageApiKeyConfigured: boolean }>(
+    void kernelGet<{ baseUrl: string; model: string; apiKey: string; apiKeyConfigured: boolean; embeddingBaseUrl: string; embeddingModel: string; embeddingApiKey: string; embeddingApiKeyConfigured: boolean; roleImageBaseUrl: string; roleImageModel: string; roleImageApiKey: string; roleImageApiKeyConfigured: boolean; sceneImageBaseUrl: string; sceneImageModel: string; sceneImageApiKey: string; sceneImageApiKeyConfigured: boolean; visionBaseUrl:string; visionModel:string; visionApiKey:string; visionApiKeyConfigured:boolean }>(
       "/api/settings/llm",
       { cache: "no-store" },
     )
@@ -187,6 +191,8 @@ function SettingsPage({
         setSceneImageModel(config.sceneImageModel || "wan2.7-image");
         setSceneImageApiKey(config.sceneImageApiKey);
         setSceneImageApiKeyConfigured(config.sceneImageApiKeyConfigured);
+        setVisionApiKey(config.visionApiKey);
+        setVisionApiKeyConfigured(config.visionApiKeyConfigured);
       })
       .catch((reason) => setError(message(reason)));
   }, [location.key]);
@@ -195,7 +201,7 @@ function SettingsPage({
     const timer = window.setTimeout(() => embeddingSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 100);
     return () => window.clearTimeout(timer);
   }, [embeddingGuide]);
-  async function saveConfig(kind: "model" | "embedding" | "roleImage" | "sceneImage") {
+  async function saveConfig(kind: "model" | "embedding" | "roleImage" | "sceneImage" | "vision") {
     setNotice("");
     setError("");
     if (kind === "embedding" && (!embeddingBaseUrl.trim() || !embeddingModel.trim() || (!embeddingApiKey.trim() && !embeddingApiKeyConfigured))) {
@@ -210,6 +216,7 @@ function SettingsPage({
       setError("请完整填写剧情图片生成服务地址、模型和 API Key 后再保存。");
       return;
     }
+    if (kind === "vision" && !visionApiKey.trim() && !visionApiKeyConfigured) { setError("请输入 DashScope API Key 后再保存。"); return; }
     try {
       await kernelPatch("/api/settings/llm", {
         base_url: baseUrl,
@@ -224,13 +231,15 @@ function SettingsPage({
         scene_image_base_url: sceneImageBaseUrl,
         scene_image_model: sceneImageModel,
         scene_image_api_key: sceneImageApiKey,
+        vision_api_key: visionApiKey,
       });
       onModelConfigured();
       if (kind === "roleImage") setRoleImageApiKeyConfigured(true);
       if (kind === "sceneImage") setSceneImageApiKeyConfigured(true);
       if (kind === "model") setApiKeyConfigured(true);
       if (kind === "embedding") setEmbeddingApiKeyConfigured(true);
-      setNotice(kind === "embedding" ? "Embedding 配置已保存，可以返回工作台构建知识库。" : kind === "roleImage" ? "角色图片生成模型配置已保存" : kind === "sceneImage" ? "剧情图片生成模型配置已保存" : "大模型配置已保存");
+      if (kind === "vision") setVisionApiKeyConfigured(true);
+      setNotice(kind === "embedding" ? "Embedding 配置已保存，可以返回工作台构建知识库。" : kind === "roleImage" ? "角色图片生成模型配置已保存" : kind === "sceneImage" ? "剧情图片生成模型配置已保存" : kind === "vision" ? "图片识文 API Key 已保存" : "大模型配置已保存");
     } catch (reason) {
       setError(message(reason));
     }
@@ -239,14 +248,14 @@ function SettingsPage({
     event.preventDefault();
     await saveConfig("model");
   }
-  async function testConnection(kind: "model" | "embedding" | "roleImage" | "sceneImage" = "model") {
+  async function testConnection(kind: "model" | "embedding" | "roleImage" | "sceneImage" | "vision" = "model") {
     setNotice("");
     setError("");
     setTesting(true);
     try {
-      const values = kind === "embedding" ? [embeddingBaseUrl, embeddingModel, embeddingApiKey] : kind === "roleImage" ? [roleImageBaseUrl, roleImageModel, roleImageApiKey] : kind === "sceneImage" ? [sceneImageBaseUrl, sceneImageModel, sceneImageApiKey] : [baseUrl, model, apiKey];
-      if (!values[2] && !(kind === "model" ? apiKeyConfigured : kind === "embedding" ? embeddingApiKeyConfigured : kind === "roleImage" ? roleImageApiKeyConfigured : sceneImageApiKeyConfigured)) throw new Error("请输入 API Key 后再测试连接");
-      const result = await kernelPost<{ model: string; replyPreview?: string }>(kind === "model" ? "/api/settings/llm/test" : "/api/settings/connection/test", { base_url: values[0], model: values[1], api_key: values[2], ...(kind === "model" ? {} : { kind: kind === "roleImage" ? "role_image" : kind === "sceneImage" ? "scene_image" : "embedding" }) });
+      const values = kind === "embedding" ? [embeddingBaseUrl, embeddingModel, embeddingApiKey] : kind === "roleImage" ? [roleImageBaseUrl, roleImageModel, roleImageApiKey] : kind === "sceneImage" ? [sceneImageBaseUrl, sceneImageModel, sceneImageApiKey] : kind === "vision" ? ["https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-vl-plus", visionApiKey] : [baseUrl, model, apiKey];
+      if (!values[2] && !(kind === "model" ? apiKeyConfigured : kind === "embedding" ? embeddingApiKeyConfigured : kind === "roleImage" ? roleImageApiKeyConfigured : kind === "sceneImage" ? sceneImageApiKeyConfigured : visionApiKeyConfigured)) throw new Error("请输入 API Key 后再测试连接");
+      const result = await kernelPost<{ model: string; replyPreview?: string }>(kind === "model" ? "/api/settings/llm/test" : "/api/settings/connection/test", { base_url: values[0], model: values[1], api_key: values[2], kind: kind === "roleImage" ? "role_image" : kind === "sceneImage" ? "scene_image" : kind === "vision" ? "vision" : "embedding" });
       setNotice(`连接成功 · ${result.model}${result.replyPreview ? ` · ${result.replyPreview}` : ""}`);
     } catch (reason) {
       setError(message(reason));
@@ -277,9 +286,9 @@ function SettingsPage({
       </button>
       {embeddingGuide && <aside role="alert" className="mt-5 rounded-xl border border-brand-border bg-brand-soft px-4 py-3 text-sm leading-6 text-brand">需要先完成 Embedding 配置，保存后即可返回工作台构建角色知识库。</aside>}
       <div className="mt-6 grid gap-3 sm:grid-cols-2">
-        {([['model','大模型','生成副本、剧情与角色对话',apiKeyConfigured],['embedding','角色知识库','检索副本前原文资料',embeddingApiKeyConfigured],['roleImage','角色形象生成','生成角色默认与情绪形象',roleImageApiKeyConfigured],['sceneImage','剧情图片生成','生成沉浸演出场景画面',sceneImageApiKeyConfigured]] as const).map(([kind,title,description,configured]) => <button key={kind} type="button" onClick={() => setActiveConfig(kind)} className={`rounded-[18px] border bg-workspace p-5 text-left hover:bg-hover ${embeddingGuide && kind === 'embedding' ? 'border-brand' : ''}`}><div className="flex items-center justify-between gap-3"><p className="font-medium">{title}</p><span className={`rounded-full px-2 py-0.5 text-xs ${configured ? 'bg-brand-soft text-brand' : 'bg-active text-muted-foreground'}`}>{configured ? '已配置' : '未配置'}</span></div><p className="mt-2 text-sm leading-6 text-muted-foreground">{description}</p><span className="mt-4 inline-block text-sm text-brand">打开配置 →</span></button>)}
+        {([['model','大模型','生成副本、剧情与角色对话',apiKeyConfigured],['embedding','角色知识库','检索副本前原文资料',embeddingApiKeyConfigured],['roleImage','角色形象生成','生成角色默认与情绪形象',roleImageApiKeyConfigured],['sceneImage','剧情图片生成','生成沉浸演出场景画面',sceneImageApiKeyConfigured],['vision','图片识文','识别角色素材库中的聊天截图',visionApiKeyConfigured]] as const).map(([kind,title,description,configured]) => <button key={kind} type="button" onClick={() => setActiveConfig(kind)} className={`rounded-[18px] border bg-workspace p-5 text-left hover:bg-hover ${embeddingGuide && kind === 'embedding' ? 'border-brand' : ''}`}><div className="flex items-center justify-between gap-3"><p className="font-medium">{title}</p><span className={`rounded-full px-2 py-0.5 text-xs ${configured ? 'bg-brand-soft text-brand' : 'bg-active text-muted-foreground'}`}>{configured ? '已配置' : '未配置'}</span></div><p className="mt-2 text-sm leading-6 text-muted-foreground">{description}</p><span className="mt-4 inline-block text-sm text-brand">打开配置 →</span></button>)}
       </div>
-      {activeConfig && <div className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4"><form onSubmit={(event) => { event.preventDefault(); void saveConfig(activeConfig); }} className="w-full max-w-lg rounded-[22px] border bg-workspace p-6 shadow-[var(--shadow-floating-strong)]"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-medium text-brand">模型服务配置</p><h2 className="mt-1 text-xl font-semibold">{{model:'大模型',embedding:'角色知识库 Embedding',roleImage:'角色形象生成',sceneImage:'剧情图片生成'}[activeConfig]}</h2><p className="mt-2 text-sm text-muted-foreground">配置仅保存在本机；默认掩码展示，点击小眼睛可查看完整 Key。</p></div><button type="button" onClick={() => setActiveConfig(null)} className="rounded-full p-1 hover:bg-hover"><X className="size-5" /></button></div>{activeConfig === 'model' && <><label className="mt-5 block text-sm">服务地址<input required value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={model} onChange={(e) => setModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={apiKey} onChange={setApiKey} shown={showApiKey} onToggle={() => setShowApiKey(!showApiKey)} configured={apiKeyConfigured} /></>}{activeConfig === 'embedding' && <><label className="mt-5 block text-sm">服务地址<input required value={embeddingBaseUrl} onChange={(e) => setEmbeddingBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={embeddingModel} onChange={(e) => setEmbeddingModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={embeddingApiKey} onChange={setEmbeddingApiKey} shown={showEmbeddingApiKey} onToggle={() => setShowEmbeddingApiKey(!showEmbeddingApiKey)} configured={embeddingApiKeyConfigured} /></>}{activeConfig === 'roleImage' && <><label className="mt-5 block text-sm">服务地址<input required value={roleImageBaseUrl} onChange={(e) => setRoleImageBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={roleImageModel} onChange={(e) => setRoleImageModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={roleImageApiKey} onChange={setRoleImageApiKey} shown={showRoleImageApiKey} onToggle={() => setShowRoleImageApiKey(!showRoleImageApiKey)} configured={roleImageApiKeyConfigured} /></>}{activeConfig === 'sceneImage' && <><label className="mt-5 block text-sm">服务地址<input required value={sceneImageBaseUrl} onChange={(e) => setSceneImageBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={sceneImageModel} onChange={(e) => setSceneImageModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={sceneImageApiKey} onChange={setSceneImageApiKey} shown={showSceneImageApiKey} onToggle={() => setShowSceneImageApiKey(!showSceneImageApiKey)} configured={sceneImageApiKeyConfigured} /></>}<div className="mt-6 flex justify-end gap-2"><button type="button" onClick={() => void testConnection(activeConfig)} disabled={testing} className="rounded-lg border px-4 py-2 text-sm disabled:opacity-50">{testing ? '测试中…' : '测试连接'}</button><button type="button" onClick={() => setActiveConfig(null)} className="rounded-lg border px-4 py-2 text-sm">取消</button><button className="rounded-lg bg-foreground px-4 py-2 text-sm text-primary-foreground">保存配置</button></div>{error && <p className="mt-3 text-sm text-destructive">{error}</p>}</form></div>}
+      {activeConfig && <div className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4"><form onSubmit={(event) => { event.preventDefault(); void saveConfig(activeConfig); }} className="w-full max-w-lg rounded-[22px] border bg-workspace p-6 shadow-[var(--shadow-floating-strong)]"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-medium text-brand">模型服务配置</p><h2 className="mt-1 text-xl font-semibold">{{model:'大模型',embedding:'角色知识库 Embedding',roleImage:'角色形象生成',sceneImage:'剧情图片生成',vision:'图片识文'}[activeConfig]}</h2><p className="mt-2 text-sm text-muted-foreground">{activeConfig === 'vision' ? '固定使用 Qwen3-VL（qwen3-vl-plus）。聊天截图会发送至阿里云百炼识别；仅需填写 DashScope API Key，密钥只保存在本机。' : '配置仅保存在本机；图片识文会把所选图片发送到此服务。'}</p></div><button type="button" onClick={() => setActiveConfig(null)} className="rounded-full p-1 hover:bg-hover"><X className="size-5" /></button></div>{activeConfig === 'model' && <><label className="mt-5 block text-sm">服务地址<input required value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={model} onChange={(e) => setModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={apiKey} onChange={setApiKey} shown={showApiKey} onToggle={() => setShowApiKey(!showApiKey)} configured={apiKeyConfigured} /></>}{activeConfig === 'embedding' && <><label className="mt-5 block text-sm">服务地址<input required value={embeddingBaseUrl} onChange={(e) => setEmbeddingBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={embeddingModel} onChange={(e) => setEmbeddingModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={embeddingApiKey} onChange={setEmbeddingApiKey} shown={showEmbeddingApiKey} onToggle={() => setShowEmbeddingApiKey(!showEmbeddingApiKey)} configured={embeddingApiKeyConfigured} /></>}{activeConfig === 'roleImage' && <><label className="mt-5 block text-sm">服务地址<input required value={roleImageBaseUrl} onChange={(e) => setRoleImageBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={roleImageModel} onChange={(e) => setRoleImageModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={roleImageApiKey} onChange={setRoleImageApiKey} shown={showRoleImageApiKey} onToggle={() => setShowRoleImageApiKey(!showRoleImageApiKey)} configured={roleImageApiKeyConfigured} /></>}{activeConfig === 'sceneImage' && <><label className="mt-5 block text-sm">服务地址<input required value={sceneImageBaseUrl} onChange={(e) => setSceneImageBaseUrl(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><label className="mt-3 block text-sm">模型名称<input required value={sceneImageModel} onChange={(e) => setSceneImageModel(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label><ApiKeyField value={sceneImageApiKey} onChange={setSceneImageApiKey} shown={showSceneImageApiKey} onToggle={() => setShowSceneImageApiKey(!showSceneImageApiKey)} configured={sceneImageApiKeyConfigured} /></>}{activeConfig === 'vision' && <><div className="mt-5 rounded-lg border bg-active px-3 py-2 text-sm text-muted-foreground">固定模型：Qwen3-VL（qwen3-vl-plus）</div><ApiKeyField value={visionApiKey} onChange={setVisionApiKey} shown={showVisionApiKey} onToggle={() => setShowVisionApiKey(!showVisionApiKey)} configured={visionApiKeyConfigured} /></>}<div className="mt-6 flex justify-end gap-2"><button type="button" onClick={() => void testConnection(activeConfig)} disabled={testing} className="rounded-lg border px-4 py-2 text-sm disabled:opacity-50">{testing ? '测试中…' : '测试连接'}</button><button type="button" onClick={() => setActiveConfig(null)} className="rounded-lg border px-4 py-2 text-sm">取消</button><button className="rounded-lg bg-foreground px-4 py-2 text-sm text-primary-foreground">保存配置</button></div>{error && <p className="mt-3 text-sm text-destructive">{error}</p>}</form></div>}
       <form
         onSubmit={save}
         className="hidden mt-6 rounded-[18px] border bg-workspace p-6"
@@ -426,6 +435,7 @@ function AppRoutes() {
       <Routes>
         <Route path="/" element={<LibraryHome />} />
         <Route path="/workbench" element={<RuntimeWorkbench />} />
+        <Route path="/role-materials" element={<RoleMaterialLibrary />} />
         <Route
           path="/settings"
           element={

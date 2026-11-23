@@ -377,7 +377,7 @@ export function LibraryHome() {
               进入、改造、体验你的故事
             </h1>
           </div>
-          <div className="flex gap-2"><button onClick={() => packageInput.current?.click()} className="inline-flex items-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-medium hover:bg-hover"><FileUp className="size-4" />导入作品</button><input ref={packageInput} type="file" accept=".zip" className="hidden" onChange={(event)=>void importPackage(event.target.files?.[0]||null)} /><button onClick={() => begin()} className="inline-flex items-center gap-2 rounded-lg bg-foreground px-4 py-2.5 text-sm font-medium text-primary-foreground"><Plus className="size-4" />新建作品</button></div>
+          <div className="flex flex-wrap gap-2"><button onClick={() => nav("/role-materials")} className="inline-flex items-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-medium hover:bg-hover"><Bot className="size-4" />角色素材库</button><button onClick={() => packageInput.current?.click()} className="inline-flex items-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-medium hover:bg-hover"><FileUp className="size-4" />导入作品</button><input ref={packageInput} type="file" accept=".zip" className="hidden" onChange={(event)=>void importPackage(event.target.files?.[0]||null)} /><button onClick={() => begin()} className="inline-flex items-center gap-2 rounded-lg bg-foreground px-4 py-2.5 text-sm font-medium text-primary-foreground"><Plus className="size-4" />新建作品</button></div>
         </div>
         {works.length ? (
           <div className="mt-8 grid gap-4 md:grid-cols-2 lg:grid-cols-3">

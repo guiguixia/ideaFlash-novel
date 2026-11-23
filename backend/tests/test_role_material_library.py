@@ -1,0 +1,109 @@
+import os
+from unittest.mock import AsyncMock, patch
+
+os.environ["NOVEL_DATABASE_URL"] = "sqlite:////tmp/ideaFlash-story-test.db"
+
+from fastapi.testclient import TestClient
+
+from main import QWEN3_VL_BASE_URL, QWEN3_VL_MODEL, app, recognition_times
+
+
+def test_role_material_library_is_singleton_and_not_a_normal_work():
+    client = TestClient(app)
+    first = client.get("/api/role-material-library")
+    second = client.get("/api/role-material-library")
+    assert first.status_code == second.status_code == 200
+    assert first.json()["data"]["work"]["id"] == second.json()["data"]["work"]["id"]
+    works = client.get("/api/works").json()["list"]
+    assert all(work["workType"] != "role_material_library" for work in works)
+
+
+def test_time_markers_are_assigned_locally_to_following_messages():
+    messages = [{"text": "一"}, {"text": "二"}, {"text": "三"}, {"text": "四"}]
+    markers = [{"afterMessage": 0, "time": "11月8日 18:35"}, {"afterMessage": 2, "time": "11月13日 10:30"}]
+    assert recognition_times(messages, markers) == ["11月8日 18:35", "11月8日 18:35", "11月13日 10:30", "11月13日 10:30"]
+
+
+def test_vision_provider_is_fixed_when_saving_settings():
+    client = TestClient(app)
+    response = client.patch(
+        "/api/settings/llm",
+        json={
+            "base_url": "https://example.test/v1",
+            "model": "example-model",
+            "vision_base_url": "https://should-not-be-used.test/v1",
+            "vision_model": "should-not-be-used",
+            "vision_api_key": "test-key",
+        },
+    )
+    assert response.status_code == 200
+    config = client.get("/api/settings/llm").json()["data"]
+    assert config["visionBaseUrl"] == QWEN3_VL_BASE_URL
+    assert config["visionModel"] == QWEN3_VL_MODEL
+
+
+def test_material_image_recognition_keeps_other_messages_and_links_are_independent():
+    client = TestClient(app)
+    material_set = client.post("/api/role-material-sets", json={"name": "群聊截图"}).json()["data"]
+    recognized = {
+        "timeMarkers": [{"afterMessage": 0, "time": "11月13日 10:30"}],
+        "messages": [
+            {"speaker": "王学彤", "side": "left", "type": "text", "text": "我们旧的测试 ecs 我释放了吧", "uncertain": False},
+            {"speaker": "王学彤", "side": "left", "type": "text", "text": "这个降为2核4G", "uncertain": False},
+            {"speaker": "董家成", "side": "left", "type": "quote", "text": "【群收款，你需支付】", "uncertain": False},
+        ],
+    }
+    with patch("main.recognize_role_material_image", new=AsyncMock(return_value=recognized)):
+        response = client.post(
+            f"/api/role-material-sets/{material_set['id']}/images",
+            files={"file": ("chat.png", b"not-a-real-png", "image/png")},
+        )
+    assert response.status_code == 200
+    material = response.json()["data"]
+    assert material["images"][0]["recognitionStatus"] == "succeeded"
+    assert "imageUrl" not in material["images"][0]
+    excerpts = material["excerpts"]
+    assert len(excerpts) == 3
+    assert excerpts[1]["occurredAt"] == "11月13日 10:30"
+    assert excerpts[2]["messageType"] == "text"
+
+    work_id = client.get("/api/role-material-library").json()["data"]["work"]["id"]
+    first_role = client.post("/api/role-material-roles", json={"name": "王学彤", "excerpt_ids": [excerpts[0]["id"]]}).json()["data"]
+    second_role = client.post("/api/role-material-roles", json={"name": "董家成", "excerpt_ids": [excerpts[0]["id"]]}).json()["data"]
+    first_link = client.post(f"/api/role-material-roles/{first_role['id']}/links", json={"excerpt_id": excerpts[0]["id"], "usages": ["speech_style"], "confirmed": True, "note": ""})
+    second_link = client.post(f"/api/role-material-roles/{second_role['id']}/links", json={"excerpt_id": excerpts[0]["id"], "usages": ["background"], "confirmed": True, "note": ""})
+    assert first_link.status_code == second_link.status_code == 200
+    assert client.get(f"/api/role-material-roles/{first_role['id']}/links").json()["data"][0]["usages"] == ["speech_style"]
+    assert client.get(f"/api/role-material-roles/{second_role['id']}/links").json()["data"][0]["usages"] == ["background"]
+
+    changed = client.patch(f"/api/role-material-excerpts/{excerpts[0]['id']}", json={"text": "手工修正后的内容", "observed_speaker_name": "王学彤", "side": "left", "occurred_at": "11月13日 10:30", "message_type": "text", "uncertain": False, "confirmed": True})
+    assert changed.status_code == 200
+    dirty_roles = client.get(f"/api/works/{work_id}/roles").json()["data"]
+    assert all(role["materialDirty"] for role in dirty_roles if role["id"] in {first_role["id"], second_role["id"]})
+
+    deleted = client.delete(f"/api/role-material-sets/{material_set['id']}")
+    assert deleted.status_code == 200
+    roles = client.get(f"/api/works/{work_id}/roles").json()["data"]
+    persisted = next(role for role in roles if role["id"] == first_role["id"])
+    assert persisted["sourceKind"] == "material"
+    assert persisted["materialDirty"] is True
+
+
+def test_material_role_chat_skips_rag_and_streams_a_reply():
+    client = TestClient(app)
+    work = client.get("/api/role-material-library").json()["data"]["work"]
+    material_set = client.post("/api/role-material-sets", json={"name": "试聊素材"}).json()["data"]
+    with patch("main.recognize_role_material_image", new=AsyncMock(return_value={"messages": [{"speaker": "素材角色", "side": "left", "type": "text", "text": "你好"}]})):
+        material = client.post(f"/api/role-material-sets/{material_set['id']}/images", files={"file": ("chat.png", b"not-a-real-png", "image/png")}).json()["data"]
+    role = client.post("/api/role-material-roles", json={"name": "素材角色", "excerpt_ids": [material["excerpts"][0]["id"]]}).json()["data"]
+    assert client.post(f"/api/works/{work['id']}/roles/{role['id']}/chat", json={"user_setting": "陌生人"}).status_code == 200
+
+    async def reply(*_args, **_kwargs):
+        yield "这是一条素材角色回复。", "test-model"
+
+    with patch("main.work_role_chat_reply_stream", new=reply):
+        response = client.post(f"/api/works/{work['id']}/roles/{role['id']}/chat/turn", json={"message": "你好"})
+    assert response.status_code == 200
+    assert "这是一条素材角色回复。" in response.text
+    assert client.delete(f"/api/works/{work['id']}/roles/{role['id']}").status_code == 200
+    assert client.get(f"/api/works/{work['id']}/roles/{role['id']}/chat").status_code == 404

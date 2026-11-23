@@ -16,10 +16,11 @@ from emotions import FIXED_EMOTION_META,FIXED_EMOTION_SLOTS,configured_emotion_s
 from auth import CurrentUser,get_current_user
 from database import Base,SessionLocal,engine,get_db,reset_legacy_schema,run_schema_migrations
 from schemas import *
-from services import _json_completion,_narration_completion,build_experience_snapshot,build_work_rag_index,compact_role_chat_memory,experience_role_cards,generate_role_image,generate_scene_image,narrate,narrate_stream,snapshot,split_source_document,work_rag_index_progress,work_role_chat_reply_stream
+from services import QWEN3_VL_BASE_URL,QWEN3_VL_MODEL,_json_completion,_narration_completion,build_experience_snapshot,build_work_rag_index,compact_role_chat_memory,experience_role_cards,generate_role_image,generate_scene_image,narrate,narrate_stream,private_json_completion,recognize_role_material_image,snapshot,split_source_document,work_rag_index_progress,work_role_chat_reply_stream
 from trace import TraceMiddleware,trace_id
 from wechat_channel import WeChatChannel
 from work_transfer import export_work,import_work,task_data
+from prompts.role_material import render_role_material_draft_prompt,render_role_material_refresh_prompt
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 NOVEL_DATA_DIR=Path(os.getenv("NOVEL_DATA_DIR") or Path(__file__).resolve().parent / "data")
 ROLE_ASSET_DIR=NOVEL_DATA_DIR / "role-cards";ROLE_ASSET_DIR.mkdir(parents=True,exist_ok=True)
@@ -34,6 +35,17 @@ LLM_INTERACTIVE_WORKERS=ThreadPoolExecutor(max_workers=2,thread_name_prefix="sto
 # 剧情生成或角色对话的工作线程，更不会阻塞 API 主线程。
 TRANSFER_WORKERS=ThreadPoolExecutor(max_workers=1,thread_name_prefix="work-transfer")
 reset_legacy_schema();Base.metadata.create_all(engine);run_schema_migrations()
+def purge_persisted_role_material_images():
+ """角色素材库只保存识别后的对话，清理旧版本遗留的原始截图。"""
+ db=SessionLocal()
+ try:
+  for row in db.query(models.RoleMaterialImage).filter(models.RoleMaterialImage.file_path!="").all():
+   path=NOVEL_DATA_DIR / "role-materials" / row.file_path
+   if path.is_file():path.unlink()
+   row.file_path="";row.sha256="";row.raw_recognition={}
+  db.commit()
+ finally:db.close()
+purge_persisted_role_material_images()
 def recover_interrupted_experience_builds():
  db=SessionLocal()
  try:
@@ -140,7 +152,7 @@ def role_conversation(chat,full=False):
  return d
 def work_role(row):
  image_url=f"/uploads/role-cards/{row.image_path}?v={(ROLE_ASSET_DIR/row.image_path).stat().st_mtime_ns}" if row.image_path and (ROLE_ASSET_DIR/row.image_path).exists() else ""
- return {"id":row.id,"name":row.name,"aliases":row.aliases or [],"identity":row.identity,"personality":row.personality,"speechStyle":row.speech_style,"appearance":row.appearance,"background":row.background,"memoryChapter":row.memory_chapter,"imageUrl":image_url,"updatedAt":row.updated_at.isoformat() if row.updated_at else None}
+ return {"id":row.id,"name":row.name,"aliases":row.aliases or [],"identity":row.identity,"personality":row.personality,"speechStyle":row.speech_style,"appearance":row.appearance,"background":row.background,"memoryChapter":row.memory_chapter,"imageUrl":image_url,"sourceKind":row.source_kind,"dialogueExamples":row.dialogue_examples or [],"materialDirty":row.material_dirty,"materialSetIds":row.material_set_ids or [],"materialMemory":row.material_memory or "","materialUpdateStatus":row.material_update_status or "idle","materialUpdateError":row.material_update_error or "","updatedAt":row.updated_at.isoformat() if row.updated_at else None}
 def seed_role_cards(db,work_id,script):
  if db.query(models.ExperienceRoleCard).filter_by(script_id=script.id).count():return
  for source in experience_role_cards(script.snapshot or {}):
@@ -156,6 +168,82 @@ def owned(db,id,u):
  w=db.query(models.Work).filter_by(id=id,platform_user_id=u.platform_user_id).first()
  if not w:raise HTTPException(404,"作品不存在")
  return w
+ROLE_MATERIAL_LIBRARY_TYPE="role_material_library"
+def role_material_library(db,user):
+ work=db.query(models.Work).filter_by(platform_user_id=user.platform_user_id,work_type=ROLE_MATERIAL_LIBRARY_TYPE).first()
+ if work:return work
+ work=models.Work(platform_user_id=user.platform_user_id,title="角色素材库",work_type=ROLE_MATERIAL_LIBRARY_TYPE,summary="仅自己可见的聊天截图与人物素材",settings={"kind":"role_material_library"},status="ready")
+ db.add(work);db.commit();db.refresh(work);return work
+def role_material_image_data(row):
+ return {"id":row.id,"sequence":row.sequence,"originalName":row.original_name,"recognitionStatus":row.recognition_status,"recognitionError":row.recognition_error,"createdAt":row.created_at.isoformat() if row.created_at else None}
+def role_material_excerpt_data(row):
+ return {"id":row.id,"imageId":row.image_id,"sequence":row.sequence,"text":row.text,"observedSpeakerName":row.observed_speaker_name,"side":row.side,"occurredAt":row.occurred_at,"messageType":row.message_type,"uncertain":row.uncertain,"confirmed":row.confirmed}
+def role_material_set_data(db,row,full=False):
+ images=db.query(models.RoleMaterialImage).filter_by(set_id=row.id).order_by(models.RoleMaterialImage.sequence).all()
+ data={"id":row.id,"name":row.name,"images":[role_material_image_data(item) for item in images],"updatedAt":row.updated_at.isoformat() if row.updated_at else None}
+ if full:data["excerpts"]=[role_material_excerpt_data(item) for item in db.query(models.RoleMaterialExcerpt).filter_by(set_id=row.id).order_by(models.RoleMaterialExcerpt.image_id,models.RoleMaterialExcerpt.sequence).all()]
+ return data
+
+def _material_role_batches(rows,role):
+ names={str(name).strip().casefold() for name in [role.name,*((role.aliases or []))] if str(name).strip()}
+ records=[]
+ for index,row in enumerate(rows):
+  if (row.observed_speaker_name or "").strip().casefold() not in names:continue
+  context=[]
+  for neighbor in (rows[index-1] if index else None,rows[index+1] if index+1<len(rows) else None):
+   if neighbor and neighbor.image_id==row.image_id and (neighbor.observed_speaker_name or "").strip().casefold() not in names:
+    context.append(f"{neighbor.observed_speaker_name or '对方'}：{neighbor.text}")
+  records.append({"target":row.text,"context":"\n".join(context),"time":row.occurred_at or ""})
+ batches=[]
+ for start in range(0,len(records),40):batches.append(records[start:start+40])
+ return batches
+
+async def run_material_role_refresh(role_id:str):
+ db=SessionLocal()
+ try:
+  role=db.get(models.WorkRole,role_id)
+  if not role:return
+  role.material_update_status,role.material_update_error="running","";db.commit()
+  if not role.material_set_ids:raise RuntimeError("请先关联至少一个素材集")
+  rows=db.query(models.RoleMaterialExcerpt).filter(models.RoleMaterialExcerpt.set_id.in_(role.material_set_ids)).order_by(models.RoleMaterialExcerpt.set_id,models.RoleMaterialExcerpt.image_id,models.RoleMaterialExcerpt.sequence).all()
+  batches=_material_role_batches(rows,role)
+  if not batches:raise RuntimeError("关联素材集里没有匹配该角色名称或别名的发言")
+  current={"identity":role.identity or "","background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","longTermMemory":role.material_memory or "","dialogueExamples":role.dialogue_examples or []}
+  for batch in batches:
+   data=await private_json_completion(db,render_role_material_refresh_prompt(role.name,role.aliases or [],current,batch),stage="role_material_refresh")
+   for key in ("identity","background","personality","speechStyle","longTermMemory"):
+    value=str(data.get(key) or "").strip()
+    if value:current[key]=value[:1600]
+   examples=data.get("dialogueExamples")
+   if isinstance(examples,list):current["dialogueExamples"]=[item for item in examples if isinstance(item,dict) and str(item.get("text") or "").strip()][:12]
+  role.identity=current["identity"][:800];role.background=current["background"][:1200];role.personality=current["personality"][:800];role.speech_style=current["speechStyle"][:800];role.material_memory=current["longTermMemory"][:2000];role.dialogue_examples=current["dialogueExamples"];role.material_dirty=False;role.material_update_status,role.material_update_error="idle","";db.commit()
+ except Exception as exc:
+  if 'role' in locals() and role:
+   role.material_update_status,role.material_update_error="failed",f"{exc.__class__.__name__}: {exc}"[:500];db.commit()
+ finally:db.close()
+def material_image_for_library(db,work,image_id):
+ image=db.query(models.RoleMaterialImage).join(models.RoleMaterialSet).filter(models.RoleMaterialImage.id==image_id,models.RoleMaterialSet.work_id==work.id).first()
+ if not image:raise HTTPException(404,"素材图片不存在")
+ return image
+def material_excerpt_for_library(db,work,excerpt_id):
+ excerpt=db.query(models.RoleMaterialExcerpt).join(models.RoleMaterialSet).filter(models.RoleMaterialExcerpt.id==excerpt_id,models.RoleMaterialSet.work_id==work.id).first()
+ if not excerpt:raise HTTPException(404,"素材片段不存在")
+ return excerpt
+def recognition_times(messages,markers):
+ """时间锚点按截图的位置就近分配；模型只负责定位，归属由本地统一处理。"""
+ normalized=[]
+ for marker in markers or []:
+  if not isinstance(marker,dict):continue
+  try:after=max(0,min(len(messages),int(marker.get("afterMessage",0))))
+  except (TypeError,ValueError):continue
+  value=str(marker.get("time") or "").strip()[:80]
+  if value:normalized.append((after,value))
+ normalized.sort(key=lambda item:item[0]);result=[];current="";index=0
+ for position in range(len(messages)):
+  while index<len(normalized) and normalized[index][0]<=position:
+   current=normalized[index][1];index+=1
+  result.append(current)
+ return result
 def ensure_experience_session_title_available(db,script_id,title,exclude_id=""):
  query=db.query(models.ExperienceSession).filter_by(script_id=script_id,title=title)
  if exclude_id:query=query.filter(models.ExperienceSession.id!=exclude_id)
@@ -366,7 +454,7 @@ def wx_story_action(history,message):
  if text.isdigit() and 1<=int(text)<=len(suggestions):return suggestions[int(text)-1]
  return text
 def wx_work_menu(db,conv,mode="work_picker"):
- rows=db.query(models.Work).order_by(models.Work.updated_at.desc()).all();items=[{"id":row.id,"title":row.title} for row in rows]
+ rows=db.query(models.Work).filter(models.Work.work_type!=ROLE_MATERIAL_LIBRARY_TYPE).order_by(models.Work.updated_at.desc()).all();items=[{"id":row.id,"title":row.title} for row in rows]
  if not items:return "当前还没有作品，请先在桌面端创建作品。"
  wx_set_menu(conv,mode,items);return "可进入的作品：\n"+"\n".join(f"{index}. {item['title']}" for index,item in enumerate(items,1))+"\n回复序号选择作品。"
 def wx_script_menu(db,conv,work):
@@ -402,7 +490,7 @@ async def wx_role_turn(chat_id,message):
   if not chat:raise RuntimeError("角色会话不存在")
   card=db.get(models.WorkRole,chat.role_id);work=db.get(models.Work,card.work_id) if card else None
   if not card or not work:raise RuntimeError("角色卡不存在")
-  if work.work_type!="original_story" and work.rag_status!="ready":raise RuntimeError("请先在桌面端完成来源资料的角色知识库构建")
+  if work.work_type not in {"original_story",ROLE_MATERIAL_LIBRARY_TYPE} and work.rag_status!="ready":raise RuntimeError("请先在桌面端完成来源资料的角色知识库构建")
   history=list(chat.history or [])
   if history and history[-1].get("status")=="generating":raise RuntimeError("上一条对话仍在生成中")
   chat.history=history+[{"role":"user","content":message},{"role":"assistant","content":"","status":"generating"}];chat.updated_at=datetime.now(timezone.utc);db.commit()
@@ -514,15 +602,16 @@ async def wechat_disconnect(current_user:CurrentUser=Depends(get_current_user)):
 @app.get("/api/settings/llm")
 def llm_get(response:Response,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  response.headers["Cache-Control"]="no-store"
- c=db.get(models.LLMConfig,1);return out({"baseUrl":c.base_url if c else "https://api.deepseek.com","model":c.model if c else "deepseek-v4-pro","apiKey":c.api_key if c else "","apiKeyConfigured":bool(c and c.api_key),"embeddingBaseUrl":c.embedding_base_url if c else "","embeddingModel":c.embedding_model if c else "","embeddingApiKey":c.embedding_api_key if c else "","embeddingApiKeyConfigured":bool(c and c.embedding_api_key),"roleImageBaseUrl":c.role_image_base_url if c else "","roleImageModel":c.role_image_model if c else "","roleImageApiKey":c.role_image_api_key if c else "","roleImageApiKeyConfigured":bool(c and c.role_image_api_key),"sceneImageBaseUrl":c.scene_image_base_url if c else "","sceneImageModel":c.scene_image_model if c else "","sceneImageApiKey":c.scene_image_api_key if c else "","sceneImageApiKeyConfigured":bool(c and c.scene_image_api_key)})
+ c=db.get(models.LLMConfig,1);return out({"baseUrl":c.base_url if c else "https://api.deepseek.com","model":c.model if c else "deepseek-v4-pro","apiKey":c.api_key if c else "","apiKeyConfigured":bool(c and c.api_key),"embeddingBaseUrl":c.embedding_base_url if c else "","embeddingModel":c.embedding_model if c else "","embeddingApiKey":c.embedding_api_key if c else "","embeddingApiKeyConfigured":bool(c and c.embedding_api_key),"roleImageBaseUrl":c.role_image_base_url if c else "","roleImageModel":c.role_image_model if c else "","roleImageApiKey":c.role_image_api_key if c else "","roleImageApiKeyConfigured":bool(c and c.role_image_api_key),"sceneImageBaseUrl":c.scene_image_base_url if c else "","sceneImageModel":c.scene_image_model if c else "","sceneImageApiKey":c.scene_image_api_key if c else "","sceneImageApiKeyConfigured":bool(c and c.scene_image_api_key),"visionBaseUrl":QWEN3_VL_BASE_URL,"visionModel":QWEN3_VL_MODEL,"visionApiKey":c.vision_api_key if c else "","visionApiKeyConfigured":bool(c and c.vision_api_key)})
 @app.patch("/api/settings/llm")
 def llm_set(body:LLMConfigUpdateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- c=db.get(models.LLMConfig,1) or models.LLMConfig(id=1);db.add(c);c.base_url=body.base_url.strip().rstrip("/");c.model=body.model.strip();c.embedding_base_url=body.embedding_base_url.strip().rstrip("/");c.embedding_model=body.embedding_model.strip();c.role_image_base_url=body.role_image_base_url.strip().rstrip("/");c.role_image_model=body.role_image_model.strip();c.scene_image_base_url=body.scene_image_base_url.strip().rstrip("/");c.scene_image_model=body.scene_image_model.strip()
+ c=db.get(models.LLMConfig,1) or models.LLMConfig(id=1);db.add(c);c.base_url=body.base_url.strip().rstrip("/");c.model=body.model.strip();c.embedding_base_url=body.embedding_base_url.strip().rstrip("/");c.embedding_model=body.embedding_model.strip();c.role_image_base_url=body.role_image_base_url.strip().rstrip("/");c.role_image_model=body.role_image_model.strip();c.scene_image_base_url=body.scene_image_base_url.strip().rstrip("/");c.scene_image_model=body.scene_image_model.strip();c.vision_base_url=QWEN3_VL_BASE_URL;c.vision_model=QWEN3_VL_MODEL
  if body.api_key.strip():c.api_key=body.api_key.strip()
  if body.embedding_api_key.strip():c.embedding_api_key=body.embedding_api_key.strip()
  if body.role_image_api_key.strip():c.role_image_api_key=body.role_image_api_key.strip()
  if body.scene_image_api_key.strip():c.scene_image_api_key=body.scene_image_api_key.strip()
- db.commit();return out({"baseUrl":c.base_url,"model":c.model,"apiKeyConfigured":bool(c.api_key),"embeddingBaseUrl":c.embedding_base_url,"embeddingModel":c.embedding_model,"embeddingApiKeyConfigured":bool(c.embedding_api_key),"roleImageBaseUrl":c.role_image_base_url,"roleImageModel":c.role_image_model,"roleImageApiKeyConfigured":bool(c.role_image_api_key),"sceneImageBaseUrl":c.scene_image_base_url,"sceneImageModel":c.scene_image_model,"sceneImageApiKeyConfigured":bool(c.scene_image_api_key)},"模型配置已保存")
+ if body.vision_api_key.strip():c.vision_api_key=body.vision_api_key.strip()
+ db.commit();return out({"baseUrl":c.base_url,"model":c.model,"apiKeyConfigured":bool(c.api_key),"embeddingBaseUrl":c.embedding_base_url,"embeddingModel":c.embedding_model,"embeddingApiKeyConfigured":bool(c.embedding_api_key),"roleImageBaseUrl":c.role_image_base_url,"roleImageModel":c.role_image_model,"roleImageApiKeyConfigured":bool(c.role_image_api_key),"sceneImageBaseUrl":c.scene_image_base_url,"sceneImageModel":c.scene_image_model,"sceneImageApiKeyConfigured":bool(c.scene_image_api_key),"visionBaseUrl":QWEN3_VL_BASE_URL,"visionModel":QWEN3_VL_MODEL,"visionApiKeyConfigured":bool(c.vision_api_key)},"模型配置已保存")
 @app.post("/api/settings/llm/test")
 async def llm_test(body:LLMConfigUpdateRequest,current_user:CurrentUser=Depends(get_current_user)):
  base_url=body.base_url.strip().rstrip("/")
@@ -537,13 +626,13 @@ async def llm_test(body:LLMConfigUpdateRequest,current_user:CurrentUser=Depends(
 @app.post("/api/settings/connection/test")
 async def connection_test(body:ConnectionTestRequest,current_user:CurrentUser=Depends(get_current_user)):
  """对 Embedding 与图片服务做无生成的可达性检查，避免测试按钮产生图片费用。"""
- base_url=body.base_url.strip().rstrip("/")
+ base_url=(QWEN3_VL_BASE_URL if body.kind=="vision" else body.base_url).strip().rstrip("/")
  try:
   async with httpx.AsyncClient(timeout=10,trust_env=False,follow_redirects=True) as client:
    response=await client.get(base_url,headers={"Authorization":f"Bearer {body.api_key.strip()}"})
   if response.status_code>=500:raise RuntimeError(f"服务返回 {response.status_code}")
  except Exception as exc:raise HTTPException(400,f"连接失败：{exc}") from exc
- return out({"model":body.model,"statusCode":response.status_code},"服务可连接；实际生成会在使用时校验模型权限")
+ return out({"model":QWEN3_VL_MODEL if body.kind=="vision" else body.model,"statusCode":response.status_code},"服务可连接；实际生成会在使用时校验模型权限")
 @app.get("/api/community-qr")
 def community_qr_get():
  url=os.getenv("NOVEL_COMMUNITY_QR_IMAGE_URL",DEFAULT_COMMUNITY_QR_IMAGE_URL).strip()
@@ -564,7 +653,128 @@ def community_qr_image():
  return Response(content=remote.content,media_type=content_type,headers={"Cache-Control":"no-store, max-age=0","Pragma":"no-cache"})
 @app.get("/api/works")
 def works(current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- rows=db.query(models.Work).filter_by(platform_user_id=current_user.platform_user_id).order_by(models.Work.updated_at.desc()).all();return lst([wd(x,{"segments":db.query(models.SourceSegment).filter_by(work_id=x.id).count(),"scripts":db.query(models.ExperienceScript).filter_by(work_id=x.id).count()}) for x in rows])
+ rows=db.query(models.Work).filter_by(platform_user_id=current_user.platform_user_id).filter(models.Work.work_type!=ROLE_MATERIAL_LIBRARY_TYPE).order_by(models.Work.updated_at.desc()).all();return lst([wd(x,{"segments":db.query(models.SourceSegment).filter_by(work_id=x.id).count(),"scripts":db.query(models.ExperienceScript).filter_by(work_id=x.id).count()}) for x in rows])
+@app.get("/api/role-material-library")
+def material_library_get(current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);sets=db.query(models.RoleMaterialSet).filter_by(work_id=work.id).order_by(models.RoleMaterialSet.updated_at.desc()).all();roles=db.query(models.WorkRole).filter_by(work_id=work.id).order_by(models.WorkRole.updated_at.desc()).all()
+ return out({"work":wd(work),"sets":[role_material_set_data(db,row) for row in sets],"roles":[work_role(row) for row in roles]},"角色素材库")
+@app.post("/api/role-material-sets")
+def material_set_create(body:RoleMaterialSetRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);row=models.RoleMaterialSet(work_id=work.id,name=body.name.strip());db.add(row);db.commit();db.refresh(row);return out(role_material_set_data(db,row,True),"素材集已创建")
+@app.get("/api/role-material-sets/{set_id}")
+def material_set_get(set_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);row=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
+ if not row:raise HTTPException(404,"素材集不存在")
+ return out(role_material_set_data(db,row,True),"素材集")
+@app.patch("/api/role-material-sets/{set_id}")
+def material_set_update(set_id:str,body:RoleMaterialSetRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);row=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
+ if not row:raise HTTPException(404,"素材集不存在")
+ row.name=body.name.strip();db.commit();db.refresh(row);return out(role_material_set_data(db,row,True),"素材集已保存")
+@app.delete("/api/role-material-sets/{set_id}")
+def material_set_delete(set_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);row=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
+ if not row:raise HTTPException(404,"素材集不存在")
+ image_ids=[item.id for item in db.query(models.RoleMaterialImage).filter_by(set_id=row.id).all()];linked_roles={item.role_id for item in db.query(models.RoleMaterialLink).join(models.RoleMaterialExcerpt).filter(models.RoleMaterialExcerpt.set_id==row.id).all()}
+ db.delete(row)
+ for role in db.query(models.WorkRole).filter(models.WorkRole.id.in_(linked_roles)).all():role.material_dirty=True
+ db.commit();return out({"id":set_id,"imageCount":len(image_ids)},"素材集及其识别对话已删除；已保存角色卡保留快照")
+@app.post("/api/role-material-sets/{set_id}/images")
+async def material_image_upload(set_id:str,file:UploadFile=File(...),current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);source=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
+ if not source:raise HTTPException(404,"素材集不存在")
+ raw=await file.read();mime=file.content_type or ""
+ if mime not in {"image/jpeg","image/png","image/webp"}:raise HTTPException(400,"素材仅支持 JPG、PNG 或 WebP")
+ if not raw or len(raw)>10*1024*1024:raise HTTPException(400,"图片不能为空且不得超过 10MB")
+ sequence=(db.query(models.RoleMaterialImage).filter_by(set_id=source.id).count()+1);row=models.RoleMaterialImage(set_id=source.id,sequence=sequence,original_name=(file.filename or "聊天截图")[:500],recognition_status="running");db.add(row);db.commit();db.refresh(row)
+ try:data=await recognize_role_material_image(db.get(models.LLMConfig,1),raw,mime)
+ except Exception as exc:
+  row.recognition_status,row.recognition_error="failed",str(exc)[:1000];db.commit();raise HTTPException(400,str(exc)) from exc
+ messages=[item for item in (data.get("messages") or []) if isinstance(item,dict) and str(item.get("text") or "").strip()];times=recognition_times(messages,data.get("timeMarkers"))
+ for index,item in enumerate(messages,1):
+  db.add(models.RoleMaterialExcerpt(set_id=set_id,image_id=row.id,sequence=index,text=str(item.get("text") or "").strip()[:4000],observed_speaker_name=str(item.get("speaker") or "")[:160],side="left",occurred_at=times[index-1],message_type="text",uncertain=False,confirmed=True))
+ row.recognition_status,row.recognition_error,row.raw_recognition="succeeded","",{};db.commit();return out(role_material_set_data(db,source,True),"截图已识别；原始图片未保存，请确认和修改每条气泡")
+@app.patch("/api/role-material-sets/{set_id}/images/reorder")
+def material_image_reorder(set_id:str,body:RoleMaterialImageReorderRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);source=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
+ if not source:raise HTTPException(404,"素材集不存在")
+ rows=db.query(models.RoleMaterialImage).filter_by(set_id=source.id).all();known={item.id:item for item in rows}
+ if len(body.image_ids)!=len(rows) or set(body.image_ids)!=set(known):raise HTTPException(400,"图片排序包含无效或缺失的图片")
+ for index,image_id in enumerate(body.image_ids,1):known[image_id].sequence=index
+ db.commit();return out(role_material_set_data(db,source,True),"图片顺序已保存")
+@app.delete("/api/role-material-sets/{set_id}/images/{image_id}")
+def material_image_delete(set_id:str,image_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);image=material_image_for_library(db,work,image_id)
+ if image.set_id!=set_id:raise HTTPException(404,"素材图片不存在")
+ role_ids={item.role_id for item in db.query(models.RoleMaterialLink).join(models.RoleMaterialExcerpt).filter(models.RoleMaterialExcerpt.image_id==image.id).all()}
+ db.delete(image)
+ for role in db.query(models.WorkRole).filter(models.WorkRole.id.in_(role_ids)).all():role.material_dirty=True
+ db.commit();return out({"id":image_id},"该截图批次的识别对话已删除")
+@app.post("/api/role-material-sets/{set_id}/images/{image_id}/recognize")
+async def material_image_recognize(set_id:str,image_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);image=material_image_for_library(db,work,image_id)
+ if image.set_id!=set_id:raise HTTPException(404,"素材图片不存在")
+ raise HTTPException(410,"原始截图不会保存，无法重新识别；请重新上传该截图")
+@app.patch("/api/role-material-excerpts/{excerpt_id}")
+def material_excerpt_update(excerpt_id:str,body:RoleMaterialExcerptUpdateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);row=material_excerpt_for_library(db,work,excerpt_id);row.text=body.text.strip();row.observed_speaker_name=body.observed_speaker_name.strip();row.occurred_at=body.occurred_at.strip();row.confirmed=body.confirmed
+ for link in db.query(models.RoleMaterialLink).filter_by(excerpt_id=row.id).all():
+  role=db.get(models.WorkRole,link.role_id)
+  if role:role.material_dirty=True
+ db.commit();db.refresh(row);return out(role_material_excerpt_data(row),"素材气泡已保存")
+@app.delete("/api/role-material-excerpts/{excerpt_id}")
+def material_excerpt_delete(excerpt_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);row=material_excerpt_for_library(db,work,excerpt_id);role_ids=[item.role_id for item in db.query(models.RoleMaterialLink).filter_by(excerpt_id=row.id).all()]
+ db.delete(row)
+ for role in db.query(models.WorkRole).filter(models.WorkRole.id.in_(role_ids)).all():role.material_dirty=True
+ db.commit();return out({"id":excerpt_id},"素材气泡已删除")
+@app.post("/api/role-material-roles")
+def material_role_create(body:RoleMaterialRoleCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);excerpt_ids=list(dict.fromkeys(body.excerpt_ids));excerpts=db.query(models.RoleMaterialExcerpt).join(models.RoleMaterialSet).filter(models.RoleMaterialExcerpt.id.in_(excerpt_ids),models.RoleMaterialSet.work_id==work.id).all()
+ if len(excerpts)!=len(excerpt_ids):raise HTTPException(400,"所选对话不属于当前素材库")
+ name=body.name.strip();role=models.WorkRole(work_id=work.id,name=name,aliases=[],memory_chapter=0,source_kind="material");db.add(role);db.flush()
+ for excerpt in excerpts:db.add(models.RoleMaterialLink(role_id=role.id,excerpt_id=excerpt.id,usages=["persona","speech_style"],confirmed=True))
+ db.commit();db.refresh(role);return out(work_role(role),"已用选中的对话创建角色卡")
+@app.post("/api/role-material-roles/{role_id}/links")
+def material_role_link_create(role_id:str,body:RoleMaterialLinkRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);excerpt=material_excerpt_for_library(db,work,body.excerpt_id);link=db.query(models.RoleMaterialLink).filter_by(role_id=role.id,excerpt_id=excerpt.id).first()
+ if not link:link=models.RoleMaterialLink(role_id=role.id,excerpt_id=excerpt.id);db.add(link)
+ link.usages=list(dict.fromkeys(body.usages));link.confirmed=body.confirmed;link.note=body.note.strip();role.material_dirty=True;db.commit();db.refresh(link);return out({"id":link.id,"roleId":link.role_id,"excerptId":link.excerpt_id,"usages":link.usages,"confirmed":link.confirmed,"note":link.note},"素材已关联到角色")
+@app.delete("/api/role-material-roles/{role_id}/links/{excerpt_id}")
+def material_role_link_delete(role_id:str,excerpt_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);link=db.query(models.RoleMaterialLink).filter_by(role_id=role.id,excerpt_id=excerpt_id).first()
+ if not link:raise HTTPException(404,"素材关联不存在")
+ db.delete(link);role.material_dirty=True;db.commit();return out({},"素材关联已移除")
+@app.patch("/api/role-material-roles/{role_id}/sets")
+def material_role_sets_update(role_id:str,body:RoleMaterialSetAssociationRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);set_ids=list(dict.fromkeys(body.set_ids));count=db.query(models.RoleMaterialSet).filter(models.RoleMaterialSet.work_id==work.id,models.RoleMaterialSet.id.in_(set_ids)).count()
+ if count!=len(set_ids):raise HTTPException(400,"包含不属于当前素材库的素材集")
+ if role.material_update_status in {"queued","running"}:raise HTTPException(409,"角色正在更新，完成后再修改关联素材集")
+ role.material_set_ids=set_ids;role.material_dirty=True;db.commit();db.refresh(role);return out({"roleId":role.id,"setIds":role.material_set_ids or []},"角色素材集关联已更新")
+@app.post("/api/role-material-roles/{role_id}/refresh")
+def material_role_refresh(role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id)
+ if role.material_update_status in {"queued","running"}:return out(work_role(role),"角色正在更新")
+ if not role.material_set_ids:raise HTTPException(400,"请先关联至少一个素材集")
+ role.material_update_status,role.material_update_error="queued","";db.commit();db.refresh(role);enqueue_build_llm_worker(run_material_role_refresh,role.id);return out(work_role(role),"角色更新已开始")
+@app.get("/api/role-material-roles/{role_id}/links")
+def material_role_links(role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);rows=db.query(models.RoleMaterialLink).filter_by(role_id=role.id).all();return out([{"id":row.id,"excerptId":row.excerpt_id,"usages":row.usages or [],"confirmed":row.confirmed,"note":row.note} for row in rows])
+@app.post("/api/role-material-roles/{role_id}/draft")
+async def material_role_draft(role_id:str,body:RoleMaterialDraftRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);links=db.query(models.RoleMaterialLink).filter_by(role_id=role.id,confirmed=True).all();evidence=[]
+ if links:
+  excerpts=[(link,material_excerpt_for_library(db,work,link.excerpt_id)) for link in links if "exclude" not in (link.usages or [])]
+ else:
+  query=db.query(models.RoleMaterialExcerpt).join(models.RoleMaterialSet).filter(models.RoleMaterialSet.work_id==work.id,models.RoleMaterialExcerpt.observed_speaker_name==role.name)
+  if role.material_set_ids:query=query.filter(models.RoleMaterialExcerpt.set_id.in_(role.material_set_ids))
+  excerpts=[(None,item) for item in query.order_by(models.RoleMaterialExcerpt.created_at.asc(),models.RoleMaterialExcerpt.sequence.asc()).all()]
+ for link,excerpt in excerpts:
+  evidence.append({"usages":(link.usages if link else ["persona","speech_style"]) or [],"speaker":excerpt.observed_speaker_name,"text":excerpt.text,"type":excerpt.message_type})
+ if not evidence:raise HTTPException(400,"请至少确认一条未排除的素材后再生成角色卡")
+ prompt=render_role_material_draft_prompt(body.name.strip(),clean_work_role_aliases(body.name.strip(),body.aliases),evidence)
+ data=await private_json_completion(db,prompt,stage="role_material_card_draft")
+ return out({"name":body.name.strip(),"aliases":clean_work_role_aliases(body.name.strip(),body.aliases),"identity":str(data.get("identity") or "")[:800],"background":str(data.get("background") or "")[:1200],"appearance":str(data.get("appearance") or "")[:800],"personality":str(data.get("personality") or "")[:800],"speechStyle":str(data.get("speechStyle") or "")[:800],"dialogueExamples":data.get("dialogueExamples") if isinstance(data.get("dialogueExamples"),list) else [],"toConfirm":data.get("toConfirm") if isinstance(data.get("toConfirm"),list) else []},"人物卡草稿已生成；确认保存前不会覆盖现有角色卡")
 @app.post("/api/works")
 def work_create(body:WorkCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=models.Work(platform_user_id=current_user.platform_user_id,title=body.title.strip(),work_type="original_story",summary=body.summary.strip(),settings={"genre":body.genre,"world":body.world,"playerIdentity":body.player_identity,"openingScene":body.opening_scene,"tone":body.tone});db.add(w);db.commit();db.refresh(w);return out(wd(w),"原创故事已创建")
@@ -645,7 +855,7 @@ def work_role_for_work(db,work,role_id):
  if not role:raise HTTPException(404,"角色卡不存在")
  return role
 def validate_work_role_memory(db,work,chapter):
- if work.work_type=="original_story":
+ if work.work_type in {"original_story",ROLE_MATERIAL_LIBRARY_TYPE}:
   if chapter:raise HTTPException(400,"原创故事暂不支持章节记忆点")
   return
  if not chapter:raise HTTPException(400,"请选择角色记忆截至的章节")
@@ -671,14 +881,21 @@ def work_roles(work_id:str,current_user:CurrentUser=Depends(get_current_user),db
  w=owned(db,work_id,current_user);chats={row.role_id:row for row in db.query(models.WorkRoleChatSession).join(models.WorkRole).filter(models.WorkRole.work_id==w.id).all()};return out([{**work_role(row),"hasChat":row.id in chats,"chatUpdatedAt":chats[row.id].updated_at.isoformat() if row.id in chats and chats[row.id].updated_at else None} for row in db.query(models.WorkRole).filter_by(work_id=w.id).order_by(models.WorkRole.updated_at.desc()).all()],"作品角色卡")
 @app.post("/api/works/{work_id}/roles")
 def work_role_create(work_id:str,body:WorkRoleUpsertRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip();role=models.WorkRole(work_id=w.id,name=name,aliases=clean_work_role_aliases(name,body.aliases),identity=body.identity.strip(),personality=body.personality.strip(),speech_style=body.speech_style.strip(),appearance=body.appearance.strip(),background=body.background.strip(),memory_chapter=body.memory_chapter);db.add(role);db.commit();db.refresh(role);return out(work_role(role),"角色卡已创建")
+ w=owned(db,work_id,current_user);validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip();role=models.WorkRole(work_id=w.id,name=name,aliases=clean_work_role_aliases(name,body.aliases),identity=body.identity.strip(),personality=body.personality.strip(),speech_style=body.speech_style.strip(),appearance=body.appearance.strip(),background=body.background.strip(),memory_chapter=body.memory_chapter,source_kind="material" if w.work_type==ROLE_MATERIAL_LIBRARY_TYPE else "source",dialogue_examples=body.dialogue_examples[:12]);db.add(role);db.commit();db.refresh(role);return out(work_role(role),"角色卡已创建")
 @app.patch("/api/works/{work_id}/roles/{role_id}")
 def work_role_update(work_id:str,role_id:str,body:WorkRoleUpsertRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);validate_work_role_memory(db,w,body.memory_chapter);memory_changed=role.memory_chapter!=body.memory_chapter;name=body.name.strip();role.name,role.aliases,role.identity,role.personality,role.speech_style,role.appearance,role.background,role.memory_chapter=name,clean_work_role_aliases(name,body.aliases),body.identity.strip(),body.personality.strip(),body.speech_style.strip(),body.appearance.strip(),body.background.strip(),body.memory_chapter
+ w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);validate_work_role_memory(db,w,body.memory_chapter);memory_changed=role.memory_chapter!=body.memory_chapter;name=body.name.strip();role.name,role.aliases,role.identity,role.personality,role.speech_style,role.appearance,role.background,role.memory_chapter,role.dialogue_examples,role.material_dirty=name,clean_work_role_aliases(name,body.aliases),body.identity.strip(),body.personality.strip(),body.speech_style.strip(),body.appearance.strip(),body.background.strip(),body.memory_chapter,body.dialogue_examples[:12],False
  if memory_changed:
   chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
   if chat:chat.history=[];chat.turn=0;chat.memory_summary="";chat.summary_cursor=0
  db.commit();db.refresh(role);return out(work_role(role),"记忆点已变更，唯一会话已重置" if memory_changed else "角色卡已保存")
+@app.delete("/api/works/{work_id}/roles/{role_id}")
+def work_role_delete(work_id:str,role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id)
+ if role.image_path:
+  path=ROLE_ASSET_DIR/role.image_path
+  if path.exists():path.unlink()
+ db.delete(role);db.commit();return out({"id":role_id},"角色卡及其唯一会话已删除；素材原文仍保留")
 @app.post("/api/works/{work_id}/roles/extract")
 async def work_role_extract(work_id:str,body:WorkRoleExtractRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user)
@@ -723,7 +940,7 @@ def work_role_chat_reset(work_id:str,role_id:str,current_user:CurrentUser=Depend
 @app.post("/api/works/{work_id}/roles/{role_id}/chat/turn")
 async def work_role_chat_turn(work_id:str,role_id:str,body:RoleConversationTurnRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id)
- if w.work_type!="original_story" and w.rag_status!="ready":raise HTTPException(409,"请先在来源资料中构建完成角色知识库")
+ if w.work_type not in {"original_story",ROLE_MATERIAL_LIBRARY_TYPE} and w.rag_status!="ready":raise HTTPException(409,"请先在来源资料中构建完成角色知识库")
  chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
  history=list(chat.history or [])
