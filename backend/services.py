@@ -17,8 +17,14 @@ QWEN3_VL_MODEL="qwen3-vl-plus"
 
 def _llm_client(config:LLMConfig):return AsyncOpenAI(api_key=config.api_key,base_url=config.base_url or None,http_client=httpx.AsyncClient(trust_env=False,timeout=httpx.Timeout(90)),max_retries=0)
 def _private_model_log(stage:str,model:str,status:str,error:str=""):
- """素材链路不得写入图片、原文、Prompt 或模型回复。"""
+ """记录素材模型调用的状态元数据。"""
  logger.info("PRIVATE_MODEL_EVENT stage=%s model=%s status=%s error=%s",stage,model,status,error[:160])
+def _private_model_exchange_log(stage:str,model:str,prompt:str|None=None,raw:str=""):
+ """角色素材抽取需要可审计的完整文本输入输出，但不记录 API Key 或图片二进制。"""
+ if prompt is not None:
+  logger.info("PRIVATE_MODEL_REQUEST_BEGIN\nstage: %s\nmodel: %s\nprompt:\n%s\nPRIVATE_MODEL_REQUEST_END",stage,model,prompt)
+ if raw:
+  logger.info("PRIVATE_MODEL_RESPONSE_BEGIN\nstage: %s\nmodel: %s\ncontent:\n%s\nPRIVATE_MODEL_RESPONSE_END",stage,model,raw)
 async def recognize_role_material_image(config:LLMConfig|None,image:bytes,mime_type:str):
  if not config or not config.vision_api_key:raise RuntimeError("请先在模型设置中填写图片识文的 DashScope API Key")
  if mime_type not in {"image/jpeg","image/png","image/webp"}:raise RuntimeError("图片识文仅支持 JPG、PNG 或 WebP")
@@ -259,13 +265,17 @@ async def _json_completion(db:Session,prompt:str,temperature:float=.1,stage:str=
   raise RuntimeError(f"大模型调用失败（{config.model}）：{exc.__class__.__name__}: {exc}") from exc
  finally:await client.close()
 async def private_json_completion(db:Session,prompt:str,temperature:float=.1,stage:str="private_json_completion"):
- """用于私人素材：只记录调用元数据，不把原文、提示词或输出写入日志。"""
+ """用于私人素材；角色素材抽取阶段额外记录完整文本 Prompt 和模型输出。"""
  config=db.get(LLMConfig,1);_require_narration_config(config)
  client=_llm_client(config)
  try:
   _private_model_log(stage,config.model,"started")
+  if stage.startswith("role_material_"):
+   _private_model_exchange_log(stage,config.model,prompt)
   result=await client.chat.completions.create(model=config.model,messages=[{"role":"user","content":prompt}],temperature=temperature,response_format={"type":"json_object"},**_model_request_options(config))
   raw=(result.choices[0].message.content or "").strip()
+  if stage.startswith("role_material_"):
+   _private_model_exchange_log(stage,config.model,raw=raw)
   if not raw:raise RuntimeError(f"大模型 {config.model} 未返回内容")
   data=json.loads(raw)
   if not isinstance(data,dict):raise RuntimeError(f"大模型 {config.model} 未返回 JSON 对象")

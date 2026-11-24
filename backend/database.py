@@ -185,3 +185,9 @@ def run_schema_migrations():
             for name,definition in {"material_memory":"TEXT NOT NULL DEFAULT ''","material_update_status":"VARCHAR(20) NOT NULL DEFAULT 'idle'","material_update_error":"TEXT NOT NULL DEFAULT ''"}.items():
                 if name not in columns:connection.exec_driver_sql(f"ALTER TABLE work_roles ADD COLUMN {name} {definition}")
             connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (19, CURRENT_TIMESTAMP)")
+        role_material_self_speaker=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 20").first()
+        if not role_material_self_speaker:
+            columns={column["name"] for column in inspect(engine).get_columns("role_material_sets")}
+            if "self_speaker_name" not in columns:
+                connection.exec_driver_sql("ALTER TABLE role_material_sets ADD COLUMN self_speaker_name VARCHAR(160) NOT NULL DEFAULT ''")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (20, CURRENT_TIMESTAMP)")

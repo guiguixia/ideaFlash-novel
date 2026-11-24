@@ -6,6 +6,14 @@ os.environ["NOVEL_DATABASE_URL"] = "sqlite:////tmp/ideaFlash-story-test.db"
 from fastapi.testclient import TestClient
 
 from main import QWEN3_VL_BASE_URL, QWEN3_VL_MODEL, app, recognition_times
+from prompts.role_material import render_role_material_recognition_prompt
+
+
+def test_recognition_prompt_keeps_stickers_and_only_transcribed_audio():
+    prompt = render_role_material_recognition_prompt()
+    assert "[发送表情包]" in prompt
+    assert "未显示转写文字的语音消息跳过" in prompt
+    assert "图片、文件、引用卡片和系统提示" in prompt
 
 
 def test_role_material_library_is_singleton_and_not_a_normal_work():

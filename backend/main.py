@@ -180,11 +180,17 @@ def role_material_excerpt_data(row):
  return {"id":row.id,"imageId":row.image_id,"sequence":row.sequence,"text":row.text,"observedSpeakerName":row.observed_speaker_name,"side":row.side,"occurredAt":row.occurred_at,"messageType":row.message_type,"uncertain":row.uncertain,"confirmed":row.confirmed}
 def role_material_set_data(db,row,full=False):
  images=db.query(models.RoleMaterialImage).filter_by(set_id=row.id).order_by(models.RoleMaterialImage.sequence).all()
- data={"id":row.id,"name":row.name,"images":[role_material_image_data(item) for item in images],"updatedAt":row.updated_at.isoformat() if row.updated_at else None}
- if full:data["excerpts"]=[role_material_excerpt_data(item) for item in db.query(models.RoleMaterialExcerpt).filter_by(set_id=row.id).order_by(models.RoleMaterialExcerpt.image_id,models.RoleMaterialExcerpt.sequence).all()]
+ excerpts=db.query(models.RoleMaterialExcerpt).filter_by(set_id=row.id).order_by(models.RoleMaterialExcerpt.image_id,models.RoleMaterialExcerpt.sequence).all()
+ speaker_names=[]
+ for item in excerpts:
+  name=(item.observed_speaker_name or "").strip()
+  if name and name not in speaker_names:speaker_names.append(name)
+ data={"id":row.id,"name":row.name,"selfSpeakerName":row.self_speaker_name or "","speakerNames":speaker_names,"images":[role_material_image_data(item) for item in images],"updatedAt":row.updated_at.isoformat() if row.updated_at else None}
+ if full:data["excerpts"]=[role_material_excerpt_data(item) for item in excerpts]
  return data
 
-def _material_role_batches(rows,role):
+def _material_role_batches(rows,role,self_speakers=None):
+ self_speakers=self_speakers or {}
  names={str(name).strip().casefold() for name in [role.name,*((role.aliases or []))] if str(name).strip()}
  records=[]
  for index,row in enumerate(rows):
@@ -192,10 +198,18 @@ def _material_role_batches(rows,role):
   context=[]
   for neighbor in (rows[index-1] if index else None,rows[index+1] if index+1<len(rows) else None):
    if neighbor and neighbor.image_id==row.image_id and (neighbor.observed_speaker_name or "").strip().casefold() not in names:
-    context.append(f"{neighbor.observed_speaker_name or '对方'}：{neighbor.text}")
+    speaker=neighbor.observed_speaker_name or "对方"
+    marker=self_speakers.get(neighbor.set_id,"")
+    if marker and speaker.strip().casefold()==marker: speaker=f"本人（{speaker}）"
+    context.append(f"{speaker}：{neighbor.text}")
   records.append({"target":row.text,"context":"\n".join(context),"time":row.occurred_at or ""})
- batches=[]
- for start in range(0,len(records),40):batches.append(records[start:start+40])
+ batches=[];current=[];current_length=0
+ for record in records:
+  record_length=len(record.get("target", ""))+len(record.get("context", ""))
+  if current and current_length+record_length>1000:
+   batches.append(current);current=[];current_length=0
+  current.append(record);current_length+=record_length
+ if current:batches.append(current)
  return batches
 
 async def run_material_role_refresh(role_id:str):
@@ -205,18 +219,22 @@ async def run_material_role_refresh(role_id:str):
   if not role:return
   role.material_update_status,role.material_update_error="running","";db.commit()
   if not role.material_set_ids:raise RuntimeError("请先关联至少一个素材集")
-  rows=db.query(models.RoleMaterialExcerpt).filter(models.RoleMaterialExcerpt.set_id.in_(role.material_set_ids)).order_by(models.RoleMaterialExcerpt.set_id,models.RoleMaterialExcerpt.image_id,models.RoleMaterialExcerpt.sequence).all()
-  batches=_material_role_batches(rows,role)
+  rows=db.query(models.RoleMaterialExcerpt).join(models.RoleMaterialImage,models.RoleMaterialExcerpt.image_id==models.RoleMaterialImage.id).filter(models.RoleMaterialExcerpt.set_id.in_(role.material_set_ids)).order_by(models.RoleMaterialImage.sequence,models.RoleMaterialExcerpt.sequence).all()
+  material_sets=db.query(models.RoleMaterialSet).filter(models.RoleMaterialSet.id.in_(role.material_set_ids)).all()
+  self_speakers={item.id:(item.self_speaker_name or "").strip().casefold() for item in material_sets}
+  batches=_material_role_batches(rows,role,self_speakers)
   if not batches:raise RuntimeError("关联素材集里没有匹配该角色名称或别名的发言")
-  current={"identity":role.identity or "","background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","longTermMemory":role.material_memory or "","dialogueExamples":role.dialogue_examples or []}
+  current={"background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","longTermMemory":role.material_memory or "","dialogueExamples":role.dialogue_examples or []}
   for batch in batches:
    data=await private_json_completion(db,render_role_material_refresh_prompt(role.name,role.aliases or [],current,batch),stage="role_material_refresh")
-   for key in ("identity","background","personality","speechStyle","longTermMemory"):
+   for key in ("background","personality","speechStyle","longTermMemory"):
     value=str(data.get(key) or "").strip()
     if value:current[key]=value[:1600]
    examples=data.get("dialogueExamples")
-   if isinstance(examples,list):current["dialogueExamples"]=[item for item in examples if isinstance(item,dict) and str(item.get("text") or "").strip()][:12]
-  role.identity=current["identity"][:800];role.background=current["background"][:1200];role.personality=current["personality"][:800];role.speech_style=current["speechStyle"][:800];role.material_memory=current["longTermMemory"][:2000];role.dialogue_examples=current["dialogueExamples"];role.material_dirty=False;role.material_update_status,role.material_update_error="idle","";db.commit()
+   if isinstance(examples,list):
+    cleaned=[item for item in examples if isinstance(item,dict) and str(item.get("text") or "").strip()]
+    if cleaned:current["dialogueExamples"]=(current["dialogueExamples"]+cleaned)[:12]
+  role.background=current["background"][:1200];role.personality=current["personality"][:800];role.speech_style=current["speechStyle"][:800];role.material_memory=current["longTermMemory"][:2000];role.dialogue_examples=current["dialogueExamples"];role.material_dirty=False;role.material_update_status,role.material_update_error="idle","";db.commit()
  except Exception as exc:
   if 'role' in locals() and role:
    role.material_update_status,role.material_update_error="failed",f"{exc.__class__.__name__}: {exc}"[:500];db.commit()
@@ -660,7 +678,7 @@ def material_library_get(current_user:CurrentUser=Depends(get_current_user),db:S
  return out({"work":wd(work),"sets":[role_material_set_data(db,row) for row in sets],"roles":[work_role(row) for row in roles]},"角色素材库")
 @app.post("/api/role-material-sets")
 def material_set_create(body:RoleMaterialSetRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- work=role_material_library(db,current_user);row=models.RoleMaterialSet(work_id=work.id,name=body.name.strip());db.add(row);db.commit();db.refresh(row);return out(role_material_set_data(db,row,True),"素材集已创建")
+ work=role_material_library(db,current_user);row=models.RoleMaterialSet(work_id=work.id,name=body.name.strip(),self_speaker_name=(body.self_speaker_name or "").strip());db.add(row);db.commit();db.refresh(row);return out(role_material_set_data(db,row,True),"素材集已创建")
 @app.get("/api/role-material-sets/{set_id}")
 def material_set_get(set_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);row=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
@@ -670,7 +688,9 @@ def material_set_get(set_id:str,current_user:CurrentUser=Depends(get_current_use
 def material_set_update(set_id:str,body:RoleMaterialSetRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);row=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
  if not row:raise HTTPException(404,"素材集不存在")
- row.name=body.name.strip();db.commit();db.refresh(row);return out(role_material_set_data(db,row,True),"素材集已保存")
+ row.name=body.name.strip()
+ if body.self_speaker_name is not None:row.self_speaker_name=body.self_speaker_name.strip()
+ db.commit();db.refresh(row);return out(role_material_set_data(db,row,True),"素材集已保存")
 @app.delete("/api/role-material-sets/{set_id}")
 def material_set_delete(set_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);row=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
@@ -732,7 +752,7 @@ def material_excerpt_delete(excerpt_id:str,current_user:CurrentUser=Depends(get_
 def material_role_create(body:RoleMaterialRoleCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);excerpt_ids=list(dict.fromkeys(body.excerpt_ids));excerpts=db.query(models.RoleMaterialExcerpt).join(models.RoleMaterialSet).filter(models.RoleMaterialExcerpt.id.in_(excerpt_ids),models.RoleMaterialSet.work_id==work.id).all()
  if len(excerpts)!=len(excerpt_ids):raise HTTPException(400,"所选对话不属于当前素材库")
- name=body.name.strip();role=models.WorkRole(work_id=work.id,name=name,aliases=[],memory_chapter=0,source_kind="material");db.add(role);db.flush()
+ name=body.name.strip();aliases=clean_work_role_aliases(name,body.aliases);role=models.WorkRole(work_id=work.id,name=name,aliases=aliases,memory_chapter=0,source_kind="material");db.add(role);db.flush()
  for excerpt in excerpts:db.add(models.RoleMaterialLink(role_id=role.id,excerpt_id=excerpt.id,usages=["persona","speech_style"],confirmed=True))
  db.commit();db.refresh(role);return out(work_role(role),"已用选中的对话创建角色卡")
 @app.post("/api/role-material-roles/{role_id}/links")
@@ -774,7 +794,7 @@ async def material_role_draft(role_id:str,body:RoleMaterialDraftRequest,current_
  if not evidence:raise HTTPException(400,"请至少确认一条未排除的素材后再生成角色卡")
  prompt=render_role_material_draft_prompt(body.name.strip(),clean_work_role_aliases(body.name.strip(),body.aliases),evidence)
  data=await private_json_completion(db,prompt,stage="role_material_card_draft")
- return out({"name":body.name.strip(),"aliases":clean_work_role_aliases(body.name.strip(),body.aliases),"identity":str(data.get("identity") or "")[:800],"background":str(data.get("background") or "")[:1200],"appearance":str(data.get("appearance") or "")[:800],"personality":str(data.get("personality") or "")[:800],"speechStyle":str(data.get("speechStyle") or "")[:800],"dialogueExamples":data.get("dialogueExamples") if isinstance(data.get("dialogueExamples"),list) else [],"toConfirm":data.get("toConfirm") if isinstance(data.get("toConfirm"),list) else []},"人物卡草稿已生成；确认保存前不会覆盖现有角色卡")
+ return out({"name":body.name.strip(),"aliases":clean_work_role_aliases(body.name.strip(),body.aliases),"background":str(data.get("background") or "")[:1200],"appearance":str(data.get("appearance") or "")[:800],"personality":str(data.get("personality") or "")[:800],"speechStyle":str(data.get("speechStyle") or "")[:800],"dialogueExamples":data.get("dialogueExamples") if isinstance(data.get("dialogueExamples"),list) else [],"toConfirm":data.get("toConfirm") if isinstance(data.get("toConfirm"),list) else []},"人物卡草稿已生成；确认保存前不会覆盖现有角色卡")
 @app.post("/api/works")
 def work_create(body:WorkCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=models.Work(platform_user_id=current_user.platform_user_id,title=body.title.strip(),work_type="original_story",summary=body.summary.strip(),settings={"genre":body.genre,"world":body.world,"playerIdentity":body.player_identity,"openingScene":body.opening_scene,"tone":body.tone});db.add(w);db.commit();db.refresh(w);return out(wd(w),"原创故事已创建")
