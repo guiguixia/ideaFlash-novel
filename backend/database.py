@@ -191,3 +191,28 @@ def run_schema_migrations():
             if "self_speaker_name" not in columns:
                 connection.exec_driver_sql("ALTER TABLE role_material_sets ADD COLUMN self_speaker_name VARCHAR(160) NOT NULL DEFAULT ''")
             connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (20, CURRENT_TIMESTAMP)")
+        wechat_proactive_chat=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 21").first()
+        if not wechat_proactive_chat:
+            columns={column["name"] for column in inspect(engine).get_columns("wechat_conversations")}
+            for name,definition in {
+                "context_token":"TEXT NOT NULL DEFAULT ''",
+                "last_inbound_at":"DATETIME",
+                "last_outbound_at":"DATETIME",
+                "proactive_next_at":"DATETIME",
+                "proactive_count":"INTEGER NOT NULL DEFAULT 0",
+                "proactive_count_date":"VARCHAR(20) NOT NULL DEFAULT ''",
+            }.items():
+                if name not in columns:connection.exec_driver_sql(f"ALTER TABLE wechat_conversations ADD COLUMN {name} {definition}")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (21, CURRENT_TIMESTAMP)")
+        role_material_embeddings=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 22").first()
+        if not role_material_embeddings:
+            columns={column["name"] for column in inspect(engine).get_columns("role_material_excerpts")}
+            if "embedding" not in columns:
+                connection.exec_driver_sql("ALTER TABLE role_material_excerpts ADD COLUMN embedding JSON NOT NULL DEFAULT '[]'")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (22, CURRENT_TIMESTAMP)")
+        role_material_embedding_hash=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 23").first()
+        if not role_material_embedding_hash:
+            columns={column["name"] for column in inspect(engine).get_columns("role_material_images")}
+            if "embedding_source_hash" not in columns:
+                connection.exec_driver_sql("ALTER TABLE role_material_images ADD COLUMN embedding_source_hash VARCHAR(64) NOT NULL DEFAULT ''")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (23, CURRENT_TIMESTAMP)")

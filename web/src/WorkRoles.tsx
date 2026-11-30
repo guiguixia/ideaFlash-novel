@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ImagePlus,
+  MessageCircle,
+  Search,
   RotateCcw,
   Send,
   Sparkles,
@@ -16,6 +18,7 @@ import {
   kernelUpload,
   kernelUrl,
 } from "./lib/kernel-api";
+import { RoleChatWorkspace } from "./RoleChatWorkspace";
 
 type Role = {
   id: string;
@@ -69,16 +72,24 @@ const parseAliases = (value: string) => [
 export function WorkRoles({
   workId,
   imported,
+  initialChat = false,
+  initialRoleId = "",
+  chatMode,
+  onChatModeChange,
 }: {
   workId: string;
   imported: boolean;
+  initialChat?: boolean;
+  initialRoleId?: string;
+  chatMode?: boolean;
+  onChatModeChange?: (active: boolean) => void;
 }) {
   const [roles, setRoles] = useState<Role[]>([]);
   const [segments, setSegments] = useState<Segment[]>([]);
   const [selected, setSelected] = useState<Role | null>(null);
   const [creating, setCreating] = useState(false);
   const [createDialog, setCreateDialog] = useState(false);
-  const [roleTab, setRoleTab] = useState<"create" | "chat">("create");
+  const [roleTab, setRoleTab] = useState<"create" | "chat">(initialChat ? "chat" : "create");
   const [chatDialog, setChatDialog] = useState(false);
   const [resetDialog, setResetDialog] = useState(false);
   const [deleteChatDialog, setDeleteChatDialog] = useState(false);
@@ -88,6 +99,7 @@ export function WorkRoles({
   const [draft, setDraft] = useState<Draft>(empty);
   const [chat, setChat] = useState<Chat | null>(null);
   const [input, setInput] = useState("");
+  const [roleSearch, setRoleSearch] = useState("");
   const [aliasInput, setAliasInput] = useState("");
   const [evidence, setEvidence] = useState<Evidence[]>([]);
   const [error, setError] = useState("");
@@ -98,6 +110,11 @@ export function WorkRoles({
   const fileRef = useRef<HTMLInputElement>(null);
   const chatHistoryRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (chatMode === undefined) return;
+    setRoleTab(chatMode ? "chat" : "create");
+  }, [chatMode]);
+
   const load = async () => {
     const items = await kernelGet<Role[]>(`/api/works/${workId}/roles`);
     setRoles(items);
@@ -106,6 +123,11 @@ export function WorkRoles({
     return items;
   };
 
+  useEffect(() => {
+    if (roleTab !== "chat" || selected || !initialRoleId || !roles.length) return;
+    const target = roles.find((role) => role.id === initialRoleId && role.hasChat);
+    if (target) void select(target, "chat");
+  }, [roleTab, selected?.id, initialRoleId, roles]);
   useEffect(() => {
     void load().catch((reason) => setError(failure(reason)));
   }, [workId]);
@@ -137,6 +159,7 @@ export function WorkRoles({
 
   const beginCreate = () => {
     setRoleTab("create");
+    onChatModeChange?.(false);
     setSelected(null);
     setCreating(false);
     setCreateDialog(true);
@@ -167,6 +190,7 @@ export function WorkRoles({
               (Date.parse(left.updatedAt || "") || 0),
           )[0];
     setRoleTab(tab);
+    onChatModeChange?.(tab === "chat");
     setSelected(null);
     setCreating(false);
     setDraft(empty);
@@ -177,6 +201,21 @@ export function WorkRoles({
     setEditingUserSetting(false);
     setError("");
     if (first) void select(first, tab);
+  };
+
+  const enterChatMode = () => {
+    onChatModeChange?.(true);
+    setRoleTab("chat");
+  };
+
+  const leaveChatMode = () => {
+    setRoleTab("create");
+    setSelected(null);
+    setCreating(false);
+    setChat(null);
+    setInput("");
+    setError("");
+    onChatModeChange?.(false);
   };
 
   const select = async (role: Role, tab = roleTab) => {
@@ -507,6 +546,12 @@ export function WorkRoles({
           .filter((role) => role.hasChat)
           .sort((left, right) => byUpdatedAt(left, right, "chatUpdatedAt"))
       : [...roles].sort((left, right) => byUpdatedAt(left, right, "updatedAt"));
+  const visibleRoles = listedRoles.filter((role) =>
+    role.name.toLocaleLowerCase().includes(roleSearch.trim().toLocaleLowerCase()),
+  );
+  if (String(roleTab) === "chat") {
+    return <RoleChatWorkspace workId={workId} onBack={leaveChatMode} />;
+  }
   return (
     <section className="space-y-5">
       <nav className="flex flex-wrap gap-2" aria-label="角色功能">
@@ -517,49 +562,16 @@ export function WorkRoles({
         >
           新增角色
         </button>
-        <button
-          type="button"
-          onClick={() => switchRoleTab("chat")}
-          className={`rounded-lg border px-4 py-2 text-sm transition-colors ${roleTab === "chat" ? "border-brand-border bg-brand-soft font-semibold text-brand" : "border-border bg-workspace text-muted-foreground hover:bg-hover"}`}
-        >
-          角色聊天
-        </button>
       </nav>
-      <div className="grid gap-5 xl:grid-cols-[250px_minmax(0,1fr)]">
-        <aside className="rounded-[18px] border bg-workspace p-4">
-          <button
-            onClick={
-              roleTab === "create"
-                ? beginCreate
-                : () => {
-                    setChatRoleId("");
-                    setUserSetting("");
-                    setChatDialog(true);
-                  }
-            }
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-brand-border bg-brand-soft px-3 py-2 text-sm font-medium text-brand"
-          >
-            <UserPlus className="size-4" />
-            {roleTab === "create" ? "新建角色卡" : "新建会话"}
-          </button>
-          {roleTab === "create" && (
-            <button
-              type="button"
-              onClick={() => {
-                window.location.hash = "#/role-materials";
-              }}
-              className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-sm text-muted-foreground hover:bg-hover"
-            >
-              <ImagePlus className="size-4" />
-              从图片创建角色
-            </button>
-          )}
+      <div className={`grid gap-0 overflow-hidden rounded-[18px] border ${roleTab === "chat" ? "xl:grid-cols-[330px_minmax(0,1fr)]" : "xl:grid-cols-[250px_minmax(0,1fr)]"}`}>
+        <aside className={roleTab === "chat" ? "bg-[#e7e8eb] p-4" : "bg-workspace p-4"}>
+          {roleTab === "chat" ? <div className="flex items-center gap-2"><label className="flex min-w-0 flex-1 items-center gap-2 rounded-lg bg-white/80 px-3 py-2 text-sm text-muted-foreground shadow-sm"><Search className="size-4" /><input value={roleSearch} onChange={(event) => setRoleSearch(event.target.value)} placeholder="搜索角色" className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground" /></label><button type="button" title="新建会话" onClick={() => { setChatRoleId(""); setUserSetting(""); setChatDialog(true); }} className="grid size-9 shrink-0 place-items-center rounded-lg bg-white/80 text-foreground shadow-sm hover:bg-white"><UserPlus className="size-4" /></button></div> : <div className="flex gap-2"><button type="button" onClick={beginCreate} className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg border border-dashed border-brand-border bg-brand-soft px-3 py-2 text-sm font-medium text-brand"><UserPlus className="size-4" />新建角色卡</button><button type="button" onClick={enterChatMode} className="inline-flex items-center justify-center gap-2 rounded-lg border border-brand-border bg-brand-soft px-3 py-2 text-sm font-medium text-brand"><MessageCircle className="size-4" />聊天</button></div>}
           <div className="mt-3 space-y-2">
-            {listedRoles.map((role) => (
+            {visibleRoles.map((role) => (
               <button
                 key={role.id}
                 onClick={() => void select(role)}
-                className={`flex w-full items-center gap-3 rounded-xl border p-3 text-left text-sm ${selected?.id === role.id ? "border-brand-border bg-brand-soft" : "border-border bg-workspace/40 hover:bg-hover"}`}
+                className={`flex w-full items-center gap-3 rounded-xl border p-3 text-left text-sm ${selected?.id === role.id ? (roleTab === "chat" ? "border-transparent bg-[#09b96b] text-white" : "border-brand-border bg-brand-soft") : (roleTab === "chat" ? "border-transparent bg-transparent hover:bg-white/70" : "border-border bg-workspace/40 hover:bg-hover")}`}
               >
                 {role.imageUrl ? (
                   <img
@@ -572,28 +584,23 @@ export function WorkRoles({
                     {role.name.slice(0, 1)}
                   </span>
                 )}
-                <span className="min-w-0">
-                  <span className="block truncate font-medium">
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center justify-between gap-2"><span className="truncate font-medium">
                     {role.name}
-                  </span>
-                  <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                    {role.aliases.length
-                      ? `别名：${aliasesText(role.aliases)}`
-                      : "作品设定"}
-                  </span>
+                  </span><span className={`text-[11px] ${selected?.id === role.id && roleTab === "chat" ? "text-white/80" : "text-muted-foreground"}`}>{roleTab === "chat" ? (role.chatUpdatedAt ? new Date(role.chatUpdatedAt).toLocaleDateString() : "") : ""}</span></span>
+                  <span className={`mt-0.5 block truncate text-xs ${selected?.id === role.id && roleTab === "chat" ? "text-white/80" : "text-muted-foreground"}`}>{roleTab === "chat" ? "点击继续聊天" : role.aliases.length ? `别名：${aliasesText(role.aliases)}` : "作品设定"}</span>
                 </span>
               </button>
             ))}
-            {listedRoles.length === 0 && (
+            {visibleRoles.length === 0 && (
               <div className="rounded-xl border border-dashed border-border px-3 py-5 text-center text-xs leading-5 text-muted-foreground">
-                <p>{roleTab === "create" ? "还没有角色卡。可以从原文创建，也可以用聊天截图整理人物素材。" : "还没有角色会话。点击“新建会话”开始聊天。"}</p>
-                {roleTab === "create" && <button type="button" onClick={() => { window.location.hash = "#/role-materials"; }} className="mt-3 text-xs font-medium text-brand">去角色素材库 →</button>}
+                <p>{roleTab === "create" ? "还没有角色卡，点击“新建角色卡”开始创建。" : "还没有角色会话。点击“新建会话”开始聊天。"}</p>
               </div>
             )}
           </div>
         </aside>
 
-        <main className="rounded-[18px] border bg-workspace p-5">
+        <main className={roleTab === "chat" ? "overflow-hidden rounded-[18px] border bg-[#f0f2f5] shadow-sm" : "rounded-[18px] border bg-workspace p-5"}>
           {!editing ? (
             <div className="grid min-h-80 place-items-center text-center">
               <div>
@@ -610,7 +617,7 @@ export function WorkRoles({
                     className="rounded-lg bg-foreground px-3 py-2 text-sm text-primary-foreground"
                   >
                     从原文创建角色卡
-                  </button><button type="button" onClick={() => { window.location.hash = "#/role-materials"; }} className="rounded-lg border px-3 py-2 text-sm text-brand">从图片素材生成 →</button></div>
+                  </button></div>
                 ) : roles.length === 0 ? (
                   <button
                     onClick={() => switchRoleTab("create")}
@@ -783,16 +790,17 @@ export function WorkRoles({
                 </div>
               )}
 
-              <div
-                className={roleTab === "chat" ? "mt-1 border-t pt-5" : "hidden"}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-semibold text-brand">唯一会话</p>
-                    <h3 className="mt-1 font-semibold">
-                      当前与 {selected?.name || draft.name} 聊天
-                    </h3>
-                    {chat &&
+              <div className={roleTab === "chat" ? "" : "hidden"}>
+                <div className="flex items-center justify-between gap-3 border-b bg-[#f7f7f7] px-5 py-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    {selected?.imageUrl ? <img src={kernelUrl(selected.imageUrl)} alt="" className="size-10 rounded-md object-cover" /> : <span className="grid size-10 shrink-0 place-items-center rounded-md bg-brand-soft text-lg font-semibold text-brand">{(selected?.name || draft.name || "角").slice(0, 1)}</span>}
+                    <div className="min-w-0">
+                      <h3 className="truncate font-semibold">{selected?.name || draft.name}</h3>
+                      <p className="text-xs text-muted-foreground">在线 · 唯一会话</p>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 gap-2">
+                  {chat &&
                       (editingUserSetting ? (
                         <div className="mt-2 flex gap-2">
                           <input
@@ -827,7 +835,6 @@ export function WorkRoles({
                           </button>
                         </p>
                       ))}
-                  </div>
                   {selected && chat && (
                     <div className="flex gap-2">
                       <button
@@ -849,38 +856,43 @@ export function WorkRoles({
                       </button>
                     </div>
                   )}
+                  </div>
                 </div>
                 {selected && chat ? (
                   <>
                     <div
                       ref={chatHistoryRef}
-                      className="mt-4 max-h-80 space-y-2 overflow-auto"
+                      className="h-[min(62vh,560px)] space-y-4 overflow-auto bg-[radial-gradient(#d9d9d9_0.7px,transparent_0.7px)] bg-[size:14px_14px] px-5 py-5"
                     >
                       {chat.history.length
                         ? chat.history.map((row, index) => (
-                            <p
+                            <div
                               key={index}
-                              className={`rounded-lg p-3 text-sm leading-6 ${row.role === "user" ? "ml-10 bg-foreground text-primary-foreground" : "mr-10 bg-active"}`}
+                              className={`flex items-end gap-2 ${row.role === "user" ? "justify-end" : "justify-start"}`}
                             >
-                              {row.content || "正在回复…"}
-                            </p>
+                              {row.role !== "user" && (selected.imageUrl ? <img src={kernelUrl(selected.imageUrl)} alt="" className="size-8 shrink-0 rounded-md object-cover" /> : <span className="grid size-8 shrink-0 place-items-center rounded-md bg-brand-soft text-xs font-semibold text-brand">{selected.name.slice(0, 1)}</span>)}
+                              <p className={`max-w-[75%] whitespace-pre-wrap rounded-xl px-3.5 py-2.5 text-sm leading-6 shadow-sm ${row.role === "user" ? "rounded-br-sm bg-[#95ec69] text-[#17300f]" : "rounded-bl-sm bg-white text-[#252525]"}`}>
+                                {row.content || <span className="inline-flex items-center gap-1 text-muted-foreground"><i className="size-1.5 animate-pulse rounded-full bg-current" /><i className="size-1.5 animate-pulse rounded-full bg-current [animation-delay:120ms]" /><i className="size-1.5 animate-pulse rounded-full bg-current [animation-delay:240ms]" /></span>}
+                              </p>
+                              {row.role === "user" && <span className="grid size-8 shrink-0 place-items-center rounded-md bg-[#d7e8c5] text-xs text-[#4b6940]">我</span>}
+                            </div>
                           ))
                         : null}
                     </div>
-                    <div className="mt-3 flex gap-2">
+                    <div className="flex gap-2 border-t bg-[#f7f7f7] p-4">
                       <input
                         value={input}
                         onChange={(event) => setInput(event.target.value)}
                         onKeyDown={(event) => {
                           if (event.key === "Enter") void send();
                         }}
-                        placeholder="说点什么…"
-                        className="min-w-0 flex-1 rounded-lg border bg-surface px-3 py-2 text-sm"
+                        placeholder={`发消息给 ${selected.name}`}
+                        className="min-w-0 flex-1 rounded-lg border-0 bg-white px-4 py-3 text-sm shadow-sm outline-none ring-0"
                       />
                       <button
                         disabled={busy || !input.trim()}
                         onClick={() => void send()}
-                        className="rounded-lg bg-foreground px-3 text-primary-foreground"
+                        className="rounded-lg bg-[#07c160] px-4 text-white shadow-sm disabled:opacity-40"
                       >
                         <Send className="size-4" />
                       </button>

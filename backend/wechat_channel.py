@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - 由用户是否安装可选依赖决�
     SDK_AVAILABLE = False
 
 
-MessageHandler = Callable[[str, str], Awaitable[str]]
+MessageHandler = Callable[[str, str, str], Awaitable[str]]
 
 
 def qr_data_url(content: str) -> str:
@@ -77,6 +77,19 @@ class WeChatChannel:
         self.runtime.status.has_credentials = self.credential_path.is_file()
         return self.runtime.status.to_dict()
 
+    async def send(self, user_id: str, text: str, context_token: str = "") -> None:
+        """通过已登录机器人主动发送文本；不依赖当前调用栈中的入站消息。"""
+        bot = self.runtime.bot
+        if bot is None:
+            raise RuntimeError("微信机器人尚未连接")
+        if context_token:
+            # SDK 的公开 send() 使用内部缓存的最近 context_token；主动发送场景
+            # 从单例会话恢复持久化 token，避免必须先收到一条新消息。
+            tokens = getattr(bot, "_context_tokens", None)
+            if isinstance(tokens, dict):
+                tokens[user_id] = context_token
+        await bot.send(user_id, text)
+
     async def connect(self, *, force_login: bool = False) -> dict[str, Any]:
         if not SDK_AVAILABLE:
             self.runtime.status = WeChatStatus(status="error", error="未安装 wechatbot-sdk，请执行 pip install -r backend/requirements.txt")
@@ -105,7 +118,8 @@ class WeChatChannel:
                 if not user_id or not content:
                     return
                 try:
-                    reply = await self.handler(user_id, content)
+                    context_token = str(getattr(message, "_context_token", "") or "")
+                    reply = await self.handler(user_id, content, context_token)
                     if reply:
                         await bot.reply(message, reply)
                 except Exception:

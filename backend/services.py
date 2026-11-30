@@ -1,9 +1,9 @@
 from __future__ import annotations
-import asyncio,base64,io,json,mimetypes,re,zipfile
+import asyncio,base64,hashlib,io,json,mimetypes,re,zipfile
 import httpx
 from openai import AsyncOpenAI
 from sqlalchemy.orm import Session
-from models import ExperienceRoleCard,ExperienceScript,LLMConfig,RagSourceChunk,SourceSegment,UserProfile,Work
+from models import ExperienceRoleCard,ExperienceScript,LLMConfig,RagSourceChunk,RoleMaterialExcerpt,RoleMaterialImage,RoleMaterialSet,SourceSegment,UserProfile,Work
 from prompts.experience import render_experience_mood_protocol,render_experience_scene_prompt,render_experience_snapshot_extraction_prompt
 from prompts.historical_question import render_historical_question_resolver_prompt
 from prompts.role_chat import render_role_card_chat_prompt,render_role_chat_memory_summary_prompt
@@ -104,6 +104,91 @@ async def retrieve_work_role_knowledge(db:Session,work:Work,memory_chapter:int,m
 def _retrieved_knowledge_lines(items:list[dict]):
  """把检索命中压缩为 Prompt 可引用的短原文证据。"""
  return "\n".join(f"- 第 {item['chapter']} 节《{item['title']}》：{item['content'][:500]}" for item in items) or "- （未检索到可用的副本前原文依据。）"
+
+def _material_chat_context(db:Session,card,role_name:str,limit:int=8,preferred_excerpt_ids:list[str]|None=None):
+ """汇总包含目标角色的素材对话；允许保留群聊中的其他发言人。"""
+ set_ids=[str(item) for item in (card.material_set_ids or []) if str(item)]
+ if not set_ids:return [],[]
+ sets=db.query(RoleMaterialSet).filter(RoleMaterialSet.id.in_(set_ids)).all()
+ self_names={item.id:(item.self_speaker_name or "").strip() for item in sets if (item.self_speaker_name or "").strip()}
+ known_names=[]
+ for name in self_names.values():
+  if name not in known_names:known_names.append(name)
+ rows=db.query(RoleMaterialExcerpt).join(RoleMaterialImage,RoleMaterialExcerpt.image_id==RoleMaterialImage.id).filter(RoleMaterialExcerpt.set_id.in_(set_ids)).order_by(RoleMaterialImage.sequence,RoleMaterialExcerpt.sequence).all()
+ grouped={}
+ for row in rows:grouped.setdefault(row.image_id,[]).append(row)
+ role_names={role_name.strip().casefold(),*((str(item).strip().casefold() for item in (card.aliases or []) if str(item).strip()))}
+ examples=[]
+ candidates=[]
+ if preferred_excerpt_ids:
+  by_id={row.id:row for row in rows}
+  candidates=[by_id[item] for item in preferred_excerpt_ids if item in by_id]
+ else:
+  candidates=[row for items in grouped.values() for row in items]
+ row_order={row.id:index for index,row in enumerate(rows)}
+ candidates.sort(key=lambda row:row_order.get(row.id,0))
+ seen_images=set()
+ for row in candidates:
+   if row.image_id in seen_images:continue
+   seen_images.add(row.image_id)
+   items=grouped.get(row.image_id) or []
+   index=next((position for position,item in enumerate(items) if item.id==row.id),-1)
+   if index<0:continue
+   if (row.observed_speaker_name or "").strip().casefold() not in role_names:continue
+   window_start=max(0,index-5);window_end=min(len(items),index+6)
+   ordered_rows=items[window_start:window_end]
+   examples.append({"roleSpeaker":row.observed_speaker_name or role_name,"roleText":row.text,"orderedMessages":[{"speaker":"角色" if item is row or (item.observed_speaker_name or "").strip().casefold() in role_names else "其他发言人","displayName":item.observed_speaker_name or "未知发言人","text":item.text} for item in ordered_rows]})
+   if len(examples)>=limit:return known_names,examples
+ return known_names,examples
+
+async def build_role_material_embeddings(db:Session,set_ids:list[str]):
+ """仅为解析内容发生变化的素材图片建立带相邻上下文的向量。"""
+ config=db.get(LLMConfig,1)
+ if not config or not config.embedding_api_key or not config.embedding_base_url or not config.embedding_model:return 0
+ rows=db.query(RoleMaterialExcerpt).join(RoleMaterialImage,RoleMaterialExcerpt.image_id==RoleMaterialImage.id).filter(RoleMaterialExcerpt.set_id.in_(set_ids)).order_by(RoleMaterialImage.sequence,RoleMaterialExcerpt.sequence).all()
+ grouped={}
+ for row in rows:grouped.setdefault(row.image_id,[]).append(row)
+ images={}
+ for row in rows:images.setdefault(row.image_id,[]).append(row)
+ pending=[];changed_images=[]
+ for image_id,items in images.items():
+  image=db.get(RoleMaterialImage,image_id)
+  signature=hashlib.sha256(json.dumps([{"text":item.text,"speaker":item.observed_speaker_name,"type":item.message_type} for item in items],ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()).hexdigest()
+  if image and image.embedding_source_hash==signature and all(row.embedding for row in items):continue
+  changed_images.append((image,signature,items))
+  for index,row in enumerate(items):
+   neighbors=[item for item in (items[index-1] if index else None,items[index+1] if index+1<len(items) else None) if item]
+   context="\n".join(f"{item.observed_speaker_name or '未知发言人'}：{item.text}" for item in [*neighbors,row])
+   pending.append((row,context[:1800]))
+ for start in range(0,len(pending),20):
+  batch=pending[start:start+20];vectors=await _embed(config,[text for _,text in batch])
+  for (row,_),vector in zip(batch,vectors):row.embedding=vector
+ for image,signature,items in changed_images:
+  if image and all(row.embedding for row in items):image.embedding_source_hash=signature
+ db.commit();return len(pending)
+
+async def retrieve_material_dialogue_examples(db:Session,card,role_name:str,recent:str,message:str,limit:int=5):
+ """优先召回与本轮问题相关的角色素材对话；失败时回退到素材顺序。"""
+ set_ids=[str(item) for item in (card.material_set_ids or []) if str(item)]
+ if not set_ids:return _material_chat_context(db,card,role_name,limit)
+ config=db.get(LLMConfig,1)
+ if not config or not config.embedding_api_key or not config.embedding_base_url or not config.embedding_model:
+  return _material_chat_context(db,card,role_name,limit)
+ all_rows=db.query(RoleMaterialExcerpt).join(RoleMaterialImage,RoleMaterialExcerpt.image_id==RoleMaterialImage.id).filter(RoleMaterialExcerpt.set_id.in_(set_ids)).order_by(RoleMaterialImage.sequence,RoleMaterialExcerpt.sequence).all()
+ rows=[row for row in all_rows if row.embedding]
+ if not rows:return _material_chat_context(db,card,role_name,limit)
+ try:query_vector=(await _embed(config,[f"角色：{role_name}\n上下文：{recent}\n本轮问题：{message}"]))[0]
+ except Exception:return _material_chat_context(db,card,role_name,limit)
+ role_names={role_name.strip().casefold(),*((str(item).strip().casefold() for item in (card.aliases or []) if str(item).strip()))}
+ ranked=sorted((( _cosine(query_vector,row.embedding or []),row.id) for row in rows if (row.observed_speaker_name or "").strip().casefold() in role_names),reverse=True)
+ if not ranked:return _material_chat_context(db,card,role_name,limit)
+ # 语义召回可能漏掉最近发生的关系变化（例如分手）。始终补入按截图顺序
+ # 排在最后、且由目标角色发言的那张素材，再交给 Prompt 按原始顺序展示。
+ role_rows=[row for row in all_rows if (row.observed_speaker_name or "").strip().casefold() in role_names]
+ selected_ids=[item[1] for item in ranked[:max(1,limit-1)]]
+ if role_rows and role_rows[-1].id not in selected_ids:
+  selected_ids.append(role_rows[-1].id)
+ return _material_chat_context(db,card,role_name,len(selected_ids),selected_ids)
 async def _embed(config:LLMConfig,texts:list[str]):
  if not config.embedding_base_url or not config.embedding_api_key or not config.embedding_model:raise RuntimeError("请先在大模型设置中配置 Embedding 服务")
  client=AsyncOpenAI(api_key=config.embedding_api_key,base_url=config.embedding_base_url,http_client=httpx.AsyncClient(trust_env=False,timeout=httpx.Timeout(90)),max_retries=0)
@@ -203,23 +288,33 @@ async def generate_scene_image(config:LLMConfig,prompt:str,references:list[tuple
   else:image_url=_image_url_from_response(submitted)
   image=await client.get(image_url);image.raise_for_status();return image.content,image.headers.get("content-type","image/png").split(";",1)[0]
 
-async def _narration_completion(config:LLMConfig,prompt:str,temperature:float,stage:str):
+async def _narration_completion(config:LLMConfig,prompt:str,temperature:float,stage:str,private:bool=False):
  client=_llm_client(config)
  try:
-  _log_llm_request(stage,config,prompt,temperature)
+  if private:
+   _private_model_log(stage,config.model,"started")
+   _private_model_exchange_log(stage,config.model,prompt)
+  else:_log_llm_request(stage,config,prompt,temperature)
   response=await client.chat.completions.create(model=config.model,messages=[{"role":"user","content":prompt}],temperature=temperature,**_model_request_options(config))
   content=(response.choices[0].message.content or "场景静待你的选择。").strip()
-  _log_llm_response(stage,config,content)
+  if private:
+   _private_model_exchange_log(stage,config.model,raw=content)
+   _private_model_log(stage,config.model,"succeeded" if content else "empty")
+  else:_log_llm_response(stage,config,content)
   return content,config.model
- except Exception:
-  logger.exception("LLM_REQUEST_FAILED stage=%s model=%s",stage,config.model)
+ except Exception as exc:
+  if private:_private_model_log(stage,config.model,"failed",exc.__class__.__name__)
+  else:logger.exception("LLM_REQUEST_FAILED stage=%s model=%s",stage,config.model)
   raise
  finally:await client.close()
 async def _narration_stream(config:LLMConfig,prompt:str,temperature:float,stage:str,private:bool=False):
+ """流式调用叙事模型；私人角色聊天同样记录完整文本请求与响应。"""
  client=_llm_client(config)
  chunks=[]
  try:
-  if private:_private_model_log(stage,config.model,"started")
+  if private:
+   _private_model_log(stage,config.model,"started")
+   _private_model_exchange_log(stage,config.model,prompt)
   else:_log_llm_request(stage,config,prompt,temperature,stream=True)
   response=await client.chat.completions.create(model=config.model,messages=[{"role":"user","content":prompt}],temperature=temperature,stream=True,**_model_request_options(config))
   async for item in response:
@@ -232,7 +327,9 @@ async def _narration_stream(config:LLMConfig,prompt:str,temperature:float,stage:
   else:logger.exception("LLM_REQUEST_FAILED stage=%s model=%s",stage,config.model)
   raise
  finally:
-  if private:_private_model_log(stage,config.model,"succeeded" if chunks else "empty")
+  if private:
+   if chunks:_private_model_exchange_log(stage,config.model,raw="".join(chunks))
+   _private_model_log(stage,config.model,"succeeded" if chunks else "empty")
   elif chunks:_log_llm_response(stage,config,"".join(chunks))
   await client.close()
 def split_source_document(filename:str,content:bytes):
@@ -438,21 +535,69 @@ async def narrate_stream(db:Session,script:ExperienceScript,history:list[dict],m
 ROLE_CHAT_CONTEXT_TURNS=15
 ROLE_CHAT_SUMMARY_TURNS=10
 
+def _role_chat_recent_text(history:list[dict], role_name:str, message:str, summary_cursor:int=0) -> str:
+ """渲染本轮之前的对话；当前用户消息由 Prompt 的“本轮用户消息”单独注入。"""
+ rows=list(history[max(summary_cursor,0):])
+ if rows and rows[-1].get("role")=="user" and str(rows[-1].get("content") or "").strip()==str(message or "").strip():
+  rows=rows[:-1]
+ return "\n".join(f"{'用户' if row.get('role')=='user' else role_name}：{row.get('content','')}" for row in rows[-ROLE_CHAT_CONTEXT_TURNS*2:])
+
+async def work_role_chat_reply(db:Session,work:Work,card,history:list[dict],message:str,memory_summary:str="",summary_cursor:int=0,user_setting:str=""):
+ """小说角色的同步完整回复；提示词和 RAG 逻辑与旧流式实现保持一致。"""
+ config=db.get(LLMConfig,1);_require_narration_config(config)
+ player=db.get(UserProfile,1)
+ profile={"name":card.name,"aliases":card.aliases or [],"identity":card.identity,"personality":card.personality,"speechStyle":card.speech_style,"appearance":card.appearance,"background":card.background,"materialMemory":card.material_memory or "","memoryChapter":card.memory_chapter}
+ player_profile={"identity":player.identity,"gender":player.gender,"age":player.age,"description":player.description,"chatSetting":user_setting} if player else {"chatSetting":user_setting}
+ recent=_role_chat_recent_text(history,card.name,message,summary_cursor)
+ rag_query=f"角色：{card.name}\n上下文：\n{recent or '（无）'}\n本轮问题：{message}"
+ logger.info("ROLE_CHAT_RAG_REQUEST_BEGIN\nwork_id: %s\nrole: %s\nmemory_chapter: %s\nquery:\n%s\nROLE_CHAT_RAG_REQUEST_END",work.id,card.name,card.memory_chapter,rag_query)
+ knowledge=await retrieve_work_role_knowledge(db,work,card.memory_chapter,rag_query,card.name)
+ logger.info("ROLE_CHAT_RAG_RESPONSE_BEGIN\nwork_id: %s\nrole: %s\nhits:\n%s\nROLE_CHAT_RAG_RESPONSE_END",work.id,card.name,json.dumps(knowledge,ensure_ascii=False,indent=2))
+ prompt=render_role_card_chat_prompt(role_name=card.name,profile_json=json.dumps(profile,ensure_ascii=False),player_profile_json=json.dumps(player_profile,ensure_ascii=False),world_json=json.dumps(work.settings or {},ensure_ascii=False)[:6000],recent_messages=recent,memory_summary=memory_summary,message=message,mood_states_json="[]",dialogue_examples_json=json.dumps(card.dialogue_examples or [],ensure_ascii=False),player_dialogue_examples_json="[]",retrieved_knowledge_lines=_retrieved_knowledge_lines(knowledge))
+ return await _narration_completion(config,prompt,.75,"work_role_chat")
+
 async def work_role_chat_reply_stream(db:Session,work:Work,card,history:list[dict],message:str,memory_summary:str="",summary_cursor:int=0,user_setting:str=""):
  config=db.get(LLMConfig,1);_require_narration_config(config)
  player=db.get(UserProfile,1)
  material_role=card.source_kind=="material"
  profile={"name":card.name,"aliases":card.aliases or [],"identity":card.identity,"personality":card.personality,"speechStyle":card.speech_style,"appearance":card.appearance,"background":card.background,"materialMemory":card.material_memory or "","memoryChapter":card.memory_chapter}
  player_profile={"identity":player.identity,"gender":player.gender,"age":player.age,"description":player.description,"chatSetting":user_setting} if player else {"chatSetting":user_setting}
- recent="\n".join(f"{'用户' if row.get('role')=='user' else card.name}：{row.get('content','')}" for row in history[max(summary_cursor,0):][-ROLE_CHAT_CONTEXT_TURNS*2:])
+ player_dialogue_examples=[]
+ if material_role:
+  known_names,player_dialogue_examples=_material_chat_context(db,card,card.name)
+  player_profile={"canonicalName":"","knownNames":known_names,"identity":player.identity if player else "","gender":player.gender if player else "","age":player.age if player else "","description":player.description if player else "","chatSetting":user_setting}
+ recent=_role_chat_recent_text(history,card.name,message,summary_cursor)
  knowledge=[]
  if not material_role:
   rag_query=f"角色：{card.name}\n上下文：\n{recent or '（无）'}\n本轮问题：{message}"
   logger.info("ROLE_CHAT_RAG_REQUEST_BEGIN\nwork_id: %s\nrole: %s\nmemory_chapter: %s\nquery:\n%s\nROLE_CHAT_RAG_REQUEST_END",work.id,card.name,card.memory_chapter,rag_query)
   knowledge=await retrieve_work_role_knowledge(db,work,card.memory_chapter,rag_query,card.name)
   logger.info("ROLE_CHAT_RAG_RESPONSE_BEGIN\nwork_id: %s\nrole: %s\nhits:\n%s\nROLE_CHAT_RAG_RESPONSE_END",work.id,card.name,json.dumps(knowledge,ensure_ascii=False,indent=2))
- prompt=render_role_card_chat_prompt(role_name=card.name,profile_json=json.dumps(profile,ensure_ascii=False),player_profile_json=json.dumps(player_profile,ensure_ascii=False),world_json=json.dumps(work.settings or {},ensure_ascii=False)[:6000],recent_messages=recent,memory_summary=memory_summary,message=message,mood_states_json="[]",dialogue_examples_json=json.dumps(card.dialogue_examples or [],ensure_ascii=False),retrieved_knowledge_lines=_retrieved_knowledge_lines(knowledge) if not material_role else "- （这是用户确认的私人素材角色。不得杜撰素材之外的共同经历或事实。）")
+ prompt=render_role_card_chat_prompt(role_name=card.name,profile_json=json.dumps(profile,ensure_ascii=False),player_profile_json=json.dumps(player_profile,ensure_ascii=False),world_json=json.dumps(work.settings or {},ensure_ascii=False)[:6000],recent_messages=recent,memory_summary=memory_summary,message=message,mood_states_json="[]",dialogue_examples_json=json.dumps([] if material_role else (card.dialogue_examples or []),ensure_ascii=False),player_dialogue_examples_json=json.dumps(player_dialogue_examples,ensure_ascii=False),retrieved_knowledge_lines=_retrieved_knowledge_lines(knowledge) if not material_role else "- （这是用户确认的私人素材角色。不得杜撰素材之外的共同经历或事实。）")
  async for chunk in _narration_stream(config,prompt,.75,"role_material_chat_stream" if material_role else "work_role_chat_stream",private=material_role):yield chunk,config.model
+
+async def work_role_material_chat_reply(db:Session,work:Work,card,history:list[dict],message:str,memory_summary:str="",summary_cursor:int=0,user_setting:str=""):
+ """私人素材角色返回 1—3 条可分段展示的完整回复，不使用 token 流。"""
+ config=db.get(LLMConfig,1);_require_narration_config(config)
+ player=db.get(UserProfile,1)
+ profile={"name":card.name,"aliases":card.aliases or [],"identity":card.identity,"personality":card.personality,"speechStyle":card.speech_style,"appearance":card.appearance,"background":card.background,"materialMemory":card.material_memory or "","memoryChapter":card.memory_chapter}
+ recent=_role_chat_recent_text(history,card.name,message,summary_cursor)
+ known_names,player_dialogue_examples=await retrieve_material_dialogue_examples(db,card,card.name,recent,message)
+ player_profile={"canonicalName":"","knownNames":known_names,"identity":player.identity if player else "","gender":player.gender if player else "","age":player.age if player else "","description":player.description if player else "","chatSetting":user_setting}
+ prompt=render_role_card_chat_prompt(role_name=card.name,profile_json=json.dumps(profile,ensure_ascii=False),player_profile_json=json.dumps(player_profile,ensure_ascii=False),world_json=json.dumps(work.settings or {},ensure_ascii=False)[:6000],recent_messages=recent,memory_summary=memory_summary,message=message,mood_states_json="[]",dialogue_examples_json=json.dumps([],ensure_ascii=False),player_dialogue_examples_json=json.dumps(player_dialogue_examples,ensure_ascii=False),retrieved_knowledge_lines="- （这是用户确认的私人素材角色。不得杜撰素材之外的共同经历或事实。）")
+ prompt += """
+
+## 输出格式
+
+请严格只输出 JSON 对象，不要输出 Markdown、解释或代码围栏：
+{"replies":["回复片段 1","回复片段 2"]}
+
+回复数量必须按本轮消息实际需要决定，输出 1—3 条。简单问候、确认或道谢可以只回复一条；只有第二条确实表达了新的意思，而且角色在这个时候会自然地单独发出来，才拆成两条。不要为了凑句数拆分，也不要把一条完整意思机械拆开。优先回应本轮消息，直接回答已经足够时就停；只有缺失的信息会影响回答且角色确实想知道时才追问。每条都是完整的一句话或短句，不要在片段前添加序号或说话人名称；不要使用客服式冷漠套话，也不要固定先安慰再追问。"""
+ data=await private_json_completion(db,prompt,.75,"role_material_chat")
+ replies=data.get("replies") if isinstance(data,dict) else None
+ replies=[str(item).strip() for item in replies if str(item).strip()] if isinstance(replies,list) else []
+ if not 1<=len(replies)<=3:raise RuntimeError("角色回复 JSON 的 replies 必须包含 1—3 条内容")
+ return replies,config.model
 
 def _select_dialogue_examples(examples:list,limit:int=5):
  """优先覆盖不同来源片段，避免同一场景的对白占满 Prompt。"""

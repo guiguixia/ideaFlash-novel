@@ -1,11 +1,13 @@
 import os
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 os.environ["NOVEL_DATABASE_URL"] = "sqlite:////tmp/ideaFlash-story-test.db"
 
 from fastapi.testclient import TestClient
 
-from main import QWEN3_VL_BASE_URL, QWEN3_VL_MODEL, app, recognition_times
+from main import PROACTIVE_MINUTES, QWEN3_VL_BASE_URL, QWEN3_VL_MODEL, _proactive_schedule, app, recognition_times
+from prompts.role_chat import dialogue_reference_lines, player_dialogue_reference_lines, render_role_proactive_decision_prompt
 from prompts.role_material import render_role_material_recognition_prompt
 
 
@@ -48,6 +50,32 @@ def test_vision_provider_is_fixed_when_saving_settings():
     config = client.get("/api/settings/llm").json()["data"]
     assert config["visionBaseUrl"] == QWEN3_VL_BASE_URL
     assert config["visionModel"] == QWEN3_VL_MODEL
+
+
+def test_role_proactive_prompt_is_decision_only_and_interval_is_bounded():
+    prompt = render_role_proactive_decision_prompt(role_name="林晚", profile_json="{}", player_setting="故人", recent_messages="用户：在吗", current_time="2026-11-24 11:40", count_today=0)
+    assert '"should_send"' in prompt
+    assert "15 到 30" in prompt
+    delay = (_proactive_schedule(datetime.now()) - datetime.now()).total_seconds() / 60
+    assert PROACTIVE_MINUTES[0] - 1 <= delay <= PROACTIVE_MINUTES[1] + 1
+
+
+def test_role_chat_dialogue_reference_keeps_person_context():
+    rendered = dialogue_reference_lines('[{"text":"我记得","context":"本人：你还记得吗？"}]')
+    assert "本人：你还记得吗？" in rendered
+    assert "角色：" in rendered
+    assert "我记得" in rendered
+
+
+def test_role_chat_player_reference_distinguishes_aliases_and_both_speakers():
+    rendered = player_dialogue_reference_lines('[{"selfSpeaker":"屿哥","selfText":"你还记得吗？","roleSpeaker":"林晚","roleText":"我记得"}]')
+    assert "本人（屿哥）：你还记得吗？" in rendered
+    assert "林晚：我记得" in rendered
+
+
+def test_role_chat_player_reference_keeps_material_message_order():
+    rendered = player_dialogue_reference_lines('[{"orderedMessages":[{"speaker":"角色","displayName":"林晚","text":"你到公司了吗？"},{"speaker":"本人","displayName":"周屿","text":"刚到楼下，你呢？"}]}]')
+    assert rendered.index("林晚：你到公司了吗？") < rendered.index("本人（周屿）：刚到楼下，你呢？")
 
 
 def test_material_image_recognition_keeps_other_messages_and_links_are_independent():
@@ -97,7 +125,7 @@ def test_material_image_recognition_keeps_other_messages_and_links_are_independe
     assert persisted["materialDirty"] is True
 
 
-def test_material_role_chat_skips_rag_and_streams_a_reply():
+def test_material_role_chat_skips_rag_and_returns_a_blocking_reply():
     client = TestClient(app)
     work = client.get("/api/role-material-library").json()["data"]["work"]
     material_set = client.post("/api/role-material-sets", json={"name": "试聊素材"}).json()["data"]
@@ -107,9 +135,9 @@ def test_material_role_chat_skips_rag_and_streams_a_reply():
     assert client.post(f"/api/works/{work['id']}/roles/{role['id']}/chat", json={"user_setting": "陌生人"}).status_code == 200
 
     async def reply(*_args, **_kwargs):
-        yield "这是一条素材角色回复。", "test-model"
+        return ["这是一条素材角色回复。"], "test-model"
 
-    with patch("main.work_role_chat_reply_stream", new=reply):
+    with patch("main.work_role_material_chat_reply", new=reply):
         response = client.post(f"/api/works/{work['id']}/roles/{role['id']}/chat/turn", json={"message": "你好"})
     assert response.status_code == 200
     assert "这是一条素材角色回复。" in response.text

@@ -1040,17 +1040,21 @@ export function RuntimeWorkbench() {
       ? tabParam || "overview"
       : "overview",
     storyTabParam = params.get("storyTab"),
+    roleChatParam = params.get("roleChat") === "1",
+    roleIdParam = params.get("role") || "",
     routeStoryTab = ["generation", "resources", "experience"].includes(storyTabParam || "")
       ? storyTabParam || "generation"
       : "generation",
     routeScriptId = params.get("script") || "";
   const [work, setWork] = useState<Work | null>(null),
     [section, setSection] = useState(routeSection),
+    [roleChatMode, setRoleChatMode] = useState(roleChatParam),
     [storyTab, setStoryTab] = useState(routeStoryTab),
     [scriptId, setScriptId] = useState(routeScriptId),
     [error, setError] = useState(""),
     [buildingKnowledge, setBuildingKnowledge] = useState(false),
     [ragPreview, setRagPreview] = useState<RagIndexPreview | null>(null);
+  const pendingRoleChatMode = useRef<boolean | null>(null);
   const reload = async () => {
     try {
       setWork(await kernelGet<Work>(`/api/works/${id}`));
@@ -1063,9 +1067,15 @@ export function RuntimeWorkbench() {
   }, [id]);
   useEffect(() => {
     setSection(routeSection);
+    if (pendingRoleChatMode.current === roleChatParam) {
+      pendingRoleChatMode.current = null;
+      setRoleChatMode(roleChatParam);
+    } else if (pendingRoleChatMode.current === null) {
+      setRoleChatMode(roleChatParam);
+    }
     setStoryTab(routeStoryTab);
     if (routeScriptId) setScriptId(routeScriptId);
-  }, [routeSection, routeScriptId, routeStoryTab]);
+  }, [roleChatParam, routeSection, routeScriptId, routeStoryTab]);
   useEffect(() => {
     if (work?.scripts?.[0] && !scriptId) setScriptId(work.scripts[0].id);
   }, [work?.id, work?.scripts?.[0]?.id]);
@@ -1121,6 +1131,20 @@ export function RuntimeWorkbench() {
     if (next === "scripts") {
       query.set("storyTab", nextStoryTab);
       if (nextScriptId) query.set("script", nextScriptId);
+    }
+    navigate(`/workbench?${query.toString()}`);
+  }
+  function setRoleChatModeAndRoute(active: boolean) {
+    pendingRoleChatMode.current = active;
+    setRoleChatMode(active);
+    setSection("characters");
+    const query = new URLSearchParams({ id, tab: "characters" });
+    if (active) {
+      query.set("tab", "characters");
+      query.set("roleChat", "1");
+    } else {
+      query.delete("roleChat");
+      query.delete("role");
     }
     navigate(`/workbench?${query.toString()}`);
   }
@@ -1221,7 +1245,7 @@ export function RuntimeWorkbench() {
         )}
       </div>
     ) : section === "characters" ? (
-      <WorkRoles workId={work.id} imported={imported} />
+      <WorkRoles workId={work.id} imported={imported} initialChat={roleChatParam} chatMode={roleChatMode} initialRoleId={roleIdParam} onChatModeChange={setRoleChatModeAndRoute} />
     ) : (
       <section className="rounded-[18px] border border-border bg-workspace p-7">
         <span className="rounded-full bg-brand-soft px-2.5 py-1 text-xs text-brand">
@@ -1287,6 +1311,9 @@ export function RuntimeWorkbench() {
         )}
       </section>
     );
+  if (section === "characters" && roleChatMode) {
+    return <div className="h-screen overflow-hidden bg-[#e7e8eb]">{body}</div>;
+  }
   const navigation = [
     ["overview", "概览"],
     ["source", "来源资料"],

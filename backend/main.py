@@ -1,7 +1,7 @@
 from __future__ import annotations
-import asyncio,json,os,re,time
+import asyncio,json,os,re,random,time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime,timezone
+from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from queue import Empty,Queue
 from dotenv import load_dotenv
@@ -16,10 +16,11 @@ from emotions import FIXED_EMOTION_META,FIXED_EMOTION_SLOTS,configured_emotion_s
 from auth import CurrentUser,get_current_user
 from database import Base,SessionLocal,engine,get_db,reset_legacy_schema,run_schema_migrations
 from schemas import *
-from services import QWEN3_VL_BASE_URL,QWEN3_VL_MODEL,_json_completion,_narration_completion,build_experience_snapshot,build_work_rag_index,compact_role_chat_memory,experience_role_cards,generate_role_image,generate_scene_image,narrate,narrate_stream,private_json_completion,recognize_role_material_image,snapshot,split_source_document,work_rag_index_progress,work_role_chat_reply_stream
+from services import QWEN3_VL_BASE_URL,QWEN3_VL_MODEL,_json_completion,_narration_completion,build_experience_snapshot,build_role_material_embeddings,build_work_rag_index,compact_role_chat_memory,experience_role_cards,generate_role_image,generate_scene_image,narrate,narrate_stream,private_json_completion,recognize_role_material_image,snapshot,split_source_document,work_rag_index_progress,work_role_chat_reply,work_role_chat_reply_stream,work_role_material_chat_reply
 from trace import TraceMiddleware,trace_id
 from wechat_channel import WeChatChannel
 from work_transfer import export_work,import_work,task_data
+from prompts.role_chat import render_role_proactive_decision_prompt
 from prompts.role_material import render_role_material_draft_prompt,render_role_material_refresh_prompt
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 NOVEL_DATA_DIR=Path(os.getenv("NOVEL_DATA_DIR") or Path(__file__).resolve().parent / "data")
@@ -46,6 +47,17 @@ def purge_persisted_role_material_images():
   db.commit()
  finally:db.close()
 purge_persisted_role_material_images()
+def purge_material_role_dialogue_summaries():
+ db=SessionLocal()
+ try:
+  rows=db.query(models.WorkRole).filter_by(source_kind="material").filter(models.WorkRole.dialogue_examples.is_not(None)).all()
+  changed=False
+  for row in rows:
+   if row.dialogue_examples:
+    row.dialogue_examples=[];changed=True
+  if changed:db.commit()
+ finally:db.close()
+purge_material_role_dialogue_summaries()
 def recover_interrupted_experience_builds():
  db=SessionLocal()
  try:
@@ -137,6 +149,8 @@ def normalize_role_chat_history(history):
    if not item.get("mood") or item.get("mood")=="default":item["mood"]=match.group(1)
   cleaned.append(item)
  return cleaned
+def role_chat_message(role:str,content:str,**fields):
+ return {"role":role,"content":content,"createdAt":datetime.now(timezone.utc).isoformat(),**fields}
 def role_card(row):
  def image_url(path):
   asset=ROLE_ASSET_DIR/path
@@ -224,17 +238,13 @@ async def run_material_role_refresh(role_id:str):
   self_speakers={item.id:(item.self_speaker_name or "").strip().casefold() for item in material_sets}
   batches=_material_role_batches(rows,role,self_speakers)
   if not batches:raise RuntimeError("关联素材集里没有匹配该角色名称或别名的发言")
-  current={"background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","longTermMemory":role.material_memory or "","dialogueExamples":role.dialogue_examples or []}
+  current={"background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","longTermMemory":role.material_memory or ""}
   for batch in batches:
    data=await private_json_completion(db,render_role_material_refresh_prompt(role.name,role.aliases or [],current,batch),stage="role_material_refresh")
    for key in ("background","personality","speechStyle","longTermMemory"):
     value=str(data.get(key) or "").strip()
     if value:current[key]=value[:1600]
-   examples=data.get("dialogueExamples")
-   if isinstance(examples,list):
-    cleaned=[item for item in examples if isinstance(item,dict) and str(item.get("text") or "").strip()]
-    if cleaned:current["dialogueExamples"]=(current["dialogueExamples"]+cleaned)[:12]
-  role.background=current["background"][:1200];role.personality=current["personality"][:800];role.speech_style=current["speechStyle"][:800];role.material_memory=current["longTermMemory"][:2000];role.dialogue_examples=current["dialogueExamples"];role.material_dirty=False;role.material_update_status,role.material_update_error="idle","";db.commit()
+  role.background=current["background"][:1200];role.personality=current["personality"][:800];role.speech_style=current["speechStyle"][:800];role.material_memory=current["longTermMemory"][:2000];role.dialogue_examples=[];role.material_dirty=False;role.material_update_status,role.material_update_error="idle","";db.commit()
  except Exception as exc:
   if 'role' in locals() and role:
    role.material_update_status,role.material_update_error="failed",f"{exc.__class__.__name__}: {exc}"[:500];db.commit()
@@ -276,6 +286,10 @@ def enqueue_interactive_llm_worker(job,*args):
  return LLM_INTERACTIVE_WORKERS.submit(lambda:asyncio.run(job(*args)))
 def enqueue_build_llm_worker(job,*args):
  return LLM_BUILD_WORKERS.submit(lambda:asyncio.run(job(*args)))
+async def run_material_embeddings(set_ids:list[str]):
+ db=SessionLocal()
+ try:await build_role_material_embeddings(db,set_ids)
+ finally:db.close()
 async def run_experience_build(run_id:str):
  db=SessionLocal()
  try:
@@ -442,19 +456,77 @@ async def generate_work_role_chat_turn(chat_id:str,events:Queue):
   history=normalize_role_chat_history(chat.history)
   if len(history)<2 or history[-1].get("status")!="generating":raise RuntimeError("没有待生成的角色消息")
   message=str(history[-2].get("content") or "").strip();chunks=[];model=""
-  async for chunk,item_model in work_role_chat_reply_stream(db,work,card,history[:-1],message,chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or ""):chunks.append(chunk);events.put(("chunk",chunk));model=item_model
+  material_persisted=False
+  if card.source_kind=="material":
+   replies,model=await work_role_material_chat_reply(db,work,card,history[:-1],message,chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "");reply="\n".join(replies);chunks.append(reply);await persist_material_role_reply(db,chat,history[:-1],replies,model);material_persisted=True;events.put(("chunk",reply))
+  else:
+   async for chunk,item_model in work_role_chat_reply_stream(db,work,card,history[:-1],message,chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or ""):chunks.append(chunk);events.put(("chunk",chunk));model=item_model
   reply="".join(chunks).strip()
   if not reply:raise RuntimeError("大模型未返回可展示内容")
-  chat.history=history[:-1]+[{"role":"assistant","content":reply,"model":model}];chat.turn+=1;await compact_role_chat_memory(db,chat,card);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat);events.put(("done",role_conversation(chat,True)))
+  if not material_persisted:chat.history=history[:-1]+[role_chat_message("assistant",reply,model=model)]
+  chat.turn+=1;await compact_role_chat_memory(db,chat,card);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat);events.put(("done",role_conversation(chat,True)))
  except Exception as exc:
   db.rollback();chat=db.get(models.WorkRoleChatSession,chat_id)
   if chat:
    history=list(chat.history or [])
-   if history and history[-1].get("status")=="generating":chat.history=history[:-1]+[{"role":"assistant","content":"","status":"failed","error":str(exc)}];chat.updated_at=datetime.now(timezone.utc);db.commit()
+   if history and history[-1].get("status")=="generating":chat.history=history[:-1]+[role_chat_message("assistant","",status="failed",error=str(exc))];chat.updated_at=datetime.now(timezone.utc);db.commit()
   events.put(("error",str(exc)))
  finally:db.close()
 
+async def persist_material_role_reply(db:Session,chat,base_history:list[dict],replies:list[str]|str,model:str):
+ """将 JSON 回复片段逐条写成助手消息，保持数据库状态可观察但不发送 token 流。"""
+ parts=[str(item).strip() for item in replies if str(item).strip()] if isinstance(replies,list) else [replies.strip()]
+ working=list(base_history)
+ for index in range(len(parts)):
+  if working and working[-1].get("role")=="assistant" and working[-1].get("status")=="generating":working[-1]={key:value for key,value in working[-1].items() if key!="status"}
+  assistant=role_chat_message("assistant",parts[index],model=model)
+  if index<len(parts)-1:assistant["status"]="generating"
+  working.append(assistant);chat.history=working;chat.updated_at=datetime.now(timezone.utc);db.commit()
+  if index<len(parts)-1:await asyncio.sleep(.45)
+
 # 微信是本地开源实例的单人入口：菜单状态与全部会话均和桌面端共享。
+PROACTIVE_MINUTES=(15,30)
+PROACTIVE_DAILY_LIMIT=6
+PROACTIVE_CHECK_INTERVAL=60
+def _proactive_schedule(now:datetime):return now+timedelta(minutes=random.randint(*PROACTIVE_MINUTES))
+def _proactive_history(history:list[dict],role_name:str):
+ return "\n".join(f"{'用户' if item.get('role')=='user' else role_name}：{item.get('content','')}" for item in (history or [])[-20:] if item.get('content'))
+async def run_wechat_proactive_check():
+ db=SessionLocal()
+ try:
+  conv=db.query(models.WeChatConversation).order_by(models.WeChatConversation.created_at.asc()).first();now=datetime.now(timezone.utc)
+  if not conv or conv.mode!="role_chat" or not conv.active_session_id or not conv.context_token or not conv.wechat_user_id:return
+  next_at=conv.proactive_next_at
+  if next_at and next_at.tzinfo is None:next_at=next_at.replace(tzinfo=timezone.utc)
+  if next_at and next_at>now:return
+  today=now.date().isoformat()
+  if conv.proactive_count_date!=today:conv.proactive_count_date,conv.proactive_count=today,0
+  if conv.proactive_count>=PROACTIVE_DAILY_LIMIT:
+   conv.proactive_next_at=now.replace(hour=23,minute=59,second=0,microsecond=0)+timedelta(minutes=1);db.commit();return
+  chat=db.get(models.WorkRoleChatSession,conv.active_session_id);role=db.get(models.WorkRole,chat.role_id) if chat else None
+  if not chat or not role:
+   conv.proactive_next_at=None;db.commit();return
+  conv.proactive_next_at=_proactive_schedule(now);db.commit()
+  profile={"name":role.name,"aliases":role.aliases or [],"personality":role.personality,"speechStyle":role.speech_style,"background":role.background,"materialMemory":role.material_memory or ""}
+  proactive_history=list(chat.history or [])
+  last_pair_user_initiated=(len(proactive_history)>=2 and proactive_history[-1].get("role")=="assistant" and proactive_history[-2].get("role")=="user" and proactive_history[-1].get("source")!="proactive")
+  prompt=render_role_proactive_decision_prompt(role_name=role.name,profile_json=json.dumps(profile,ensure_ascii=False),player_setting=chat.user_setting or "",recent_messages=_proactive_history(proactive_history,role.name),memory_summary=chat.memory_summary or "",user_initiated_recently=last_pair_user_initiated,current_time=now.astimezone().strftime("%Y-%m-%d %H:%M"),count_today=conv.proactive_count)
+  decision=await private_json_completion(db,prompt,temperature=.35,stage="role_chat_proactive_decision")
+  try:delay=max(PROACTIVE_MINUTES[0],min(PROACTIVE_MINUTES[1],int(decision.get("next_check_after_minutes") or PROACTIVE_MINUTES[0])))
+  except (TypeError,ValueError):delay=random.randint(*PROACTIVE_MINUTES)
+  conv.proactive_next_at=now+timedelta(minutes=delay)
+  message=str(decision.get("message") or "").strip()
+  if not bool(decision.get("should_send")) or not message:db.commit();return
+  await wechat_channel.send(conv.wechat_user_id,message,conv.context_token)
+  history=list(chat.history or []);history.append({"role":"assistant","content":message,"source":"proactive","model":"proactive_decision"});chat.history=history;chat.turn+=1;chat.updated_at=now;conv.last_outbound_at=now;conv.proactive_count+=1;db.commit()
+ except asyncio.CancelledError:raise
+ except Exception:
+  logger.exception("WECHAT_PROACTIVE_CHECK_FAILED")
+ finally:db.close()
+async def wechat_proactive_loop():
+ while True:
+  await asyncio.sleep(PROACTIVE_CHECK_INTERVAL)
+  await run_wechat_proactive_check()
 def wx_command(value:str):
  value=(value or "").strip()
  return value[1:-1].strip() if len(value)>1 and value.startswith("【") and value.endswith("】") else value
@@ -511,7 +583,8 @@ async def wx_role_turn(chat_id,message):
   if work.work_type not in {"original_story",ROLE_MATERIAL_LIBRARY_TYPE} and work.rag_status!="ready":raise RuntimeError("请先在桌面端完成来源资料的角色知识库构建")
   history=list(chat.history or [])
   if history and history[-1].get("status")=="generating":raise RuntimeError("上一条对话仍在生成中")
-  chat.history=history+[{"role":"user","content":message},{"role":"assistant","content":"","status":"generating"}];chat.updated_at=datetime.now(timezone.utc);db.commit()
+  user_message=role_chat_message("user",message)
+  chat.history=history+[user_message,role_chat_message("assistant","",status="generating")];chat.updated_at=datetime.now(timezone.utc);db.commit()
  finally:db.close()
  events=Queue();await run_in_interactive_llm_worker(generate_work_role_chat_turn,chat_id,events);done={}
  while not events.empty():
@@ -520,11 +593,15 @@ async def wx_role_turn(chat_id,message):
   elif event=="error":raise RuntimeError(str(data))
  history=done.get("history") or [];latest=next((item for item in reversed(history) if item.get("role")=="assistant" and item.get("content")),None)
  return str((latest or {}).get("content") or "").strip(),done
-async def wechat_reply(user_id,incoming):
+async def wechat_reply(user_id,incoming,context_token=""):
  text=wx_command(incoming);db=SessionLocal()
  try:
   conv=db.query(models.WeChatConversation).order_by(models.WeChatConversation.created_at.asc()).first()
   if not conv:conv=models.WeChatConversation(wechat_user_id="single");db.add(conv);db.flush()
+  conv.wechat_user_id=user_id or conv.wechat_user_id
+  if context_token:conv.context_token=context_token
+  conv.last_inbound_at=datetime.now(timezone.utc)
+  conv.proactive_next_at=None
   if text in {"首页","退出"}:conv.mode="home";conv.menu_items=[];conv.active_session_id="";db.commit();return wx_home()
   if text=="作品":conv.mode="home";conv.active_session_id="";result=wx_work_menu(db,conv);db.commit();return result+wx_footer()
   if text=="剧情":
@@ -554,17 +631,17 @@ async def wechat_reply(user_id,incoming):
    if not role:conv.mode="home";db.commit();return "角色卡已不存在，请重新回复【角色】。"
    chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first();conv.menu_items=[{"id":role.id,"title":role.name}]
    if chat:
-    conv.mode="role_chat";conv.active_session_id=chat.id;db.commit();latest=next((row for row in reversed(chat.history or []) if row.get("role")=="assistant" and row.get("content")),None);return f"已进入与 {role.name} 的聊天。\n\n"+(str((latest or {}).get("content") or "现在可以直接发送消息。"))+wx_footer(True)
+    conv.mode="role_chat";conv.active_session_id=chat.id;conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));db.commit();latest=next((row for row in reversed(chat.history or []) if row.get("role")=="assistant" and row.get("content")),None);return f"已进入与 {role.name} 的聊天。\n\n"+(str((latest or {}).get("content") or "现在可以直接发送消息。"))+wx_footer(True)
    conv.mode="role_setting";conv.active_session_id="";db.commit();return f"将与 {role.name} 建立唯一会话。请回复你的聊天设定，例如“故人”“师徒”或“陌生人”；回复“跳过”则不设定。"+wx_footer()
   if conv.mode=="role_setting":
    role_id=str(((conv.menu_items or [{}])[0]).get("id") or "");role=db.query(models.WorkRole).filter_by(id=role_id,work_id=conv.active_work_id).first()
    if not role:conv.mode="home";db.commit();return "角色卡已不存在，请重新回复【角色】。"
    chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
    if not chat:chat=models.WorkRoleChatSession(role_id=role.id,user_setting="" if text in {"跳过","无"} else text);db.add(chat);db.flush()
-   conv.mode="role_chat";conv.active_session_id=chat.id;db.commit();return f"已建立与 {role.name} 的聊天。现在可以直接发送消息。"+wx_footer(True)
+   conv.mode="role_chat";conv.active_session_id=chat.id;conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));db.commit();return f"已建立与 {role.name} 的聊天。现在可以直接发送消息。"+wx_footer(True)
   if conv.mode=="role_chat":
    if not conv.active_session_id:conv.mode="home";db.commit();return wx_home()
-   reply,_=await wx_role_turn(conv.active_session_id,text);db.commit();return reply+wx_footer(True)
+   reply,_=await wx_role_turn(conv.active_session_id,text);conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));conv.last_outbound_at=datetime.now(timezone.utc);db.commit();return reply+wx_footer(True)
   if conv.mode=="script_picker":
    if not text.isdigit() or not 1<=int(text)<=len(conv.menu_items or []):db.commit();return "请回复剧情前的序号。"
    script=db.get(models.ExperienceScript,(conv.menu_items or [])[int(text)-1]["id"]);work=db.get(models.Work,conv.active_work_id)
@@ -604,9 +681,20 @@ async def wechat_reply(user_id,incoming):
   conv.mode="home";db.commit();return wx_home()
  finally:db.close()
 wechat_channel=WeChatChannel(NOVEL_DATA_DIR,wechat_reply)
+wechat_proactive_task=None
 @app.on_event("startup")
 async def restore_wechat_channel():
+ global wechat_proactive_task
  if wechat_channel.credential_path.is_file():await wechat_channel.connect()
+ wechat_proactive_task=asyncio.create_task(wechat_proactive_loop(),name="novel-wechat-proactive")
+@app.on_event("shutdown")
+async def stop_wechat_proactive_loop():
+ global wechat_proactive_task
+ if wechat_proactive_task and not wechat_proactive_task.done():
+  wechat_proactive_task.cancel()
+  try:await wechat_proactive_task
+  except asyncio.CancelledError:pass
+ wechat_proactive_task=None
 
 @app.get("/health")
 def health():return {"status":"ok"}
@@ -713,7 +801,10 @@ async def material_image_upload(set_id:str,file:UploadFile=File(...),current_use
  messages=[item for item in (data.get("messages") or []) if isinstance(item,dict) and str(item.get("text") or "").strip()];times=recognition_times(messages,data.get("timeMarkers"))
  for index,item in enumerate(messages,1):
   db.add(models.RoleMaterialExcerpt(set_id=set_id,image_id=row.id,sequence=index,text=str(item.get("text") or "").strip()[:4000],observed_speaker_name=str(item.get("speaker") or "")[:160],side="left",occurred_at=times[index-1],message_type="text",uncertain=False,confirmed=True))
- row.recognition_status,row.recognition_error,row.raw_recognition="succeeded","",{};db.commit();return out(role_material_set_data(db,source,True),"截图已识别；原始图片未保存，请确认和修改每条气泡")
+ for role in db.query(models.WorkRole).filter(models.WorkRole.work_id==work.id).all():
+  if source.id in (role.material_set_ids or []):role.material_dirty=True
+ row.recognition_status,row.recognition_error,row.raw_recognition="succeeded","",{};db.commit()
+ return out(role_material_set_data(db,source,True),"截图已识别；原始图片未保存，请确认和修改每条气泡")
 @app.patch("/api/role-material-sets/{set_id}/images/reorder")
 def material_image_reorder(set_id:str,body:RoleMaterialImageReorderRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);source=db.query(models.RoleMaterialSet).filter_by(id=set_id,work_id=work.id).first()
@@ -738,6 +829,7 @@ async def material_image_recognize(set_id:str,image_id:str,current_user:CurrentU
 @app.patch("/api/role-material-excerpts/{excerpt_id}")
 def material_excerpt_update(excerpt_id:str,body:RoleMaterialExcerptUpdateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);row=material_excerpt_for_library(db,work,excerpt_id);row.text=body.text.strip();row.observed_speaker_name=body.observed_speaker_name.strip();row.occurred_at=body.occurred_at.strip();row.confirmed=body.confirmed
+ row.embedding=[]
  for link in db.query(models.RoleMaterialLink).filter_by(excerpt_id=row.id).all():
   role=db.get(models.WorkRole,link.role_id)
   if role:role.material_dirty=True
@@ -770,13 +862,16 @@ def material_role_sets_update(role_id:str,body:RoleMaterialSetAssociationRequest
  work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);set_ids=list(dict.fromkeys(body.set_ids));count=db.query(models.RoleMaterialSet).filter(models.RoleMaterialSet.work_id==work.id,models.RoleMaterialSet.id.in_(set_ids)).count()
  if count!=len(set_ids):raise HTTPException(400,"包含不属于当前素材库的素材集")
  if role.material_update_status in {"queued","running"}:raise HTTPException(409,"角色正在更新，完成后再修改关联素材集")
- role.material_set_ids=set_ids;role.material_dirty=True;db.commit();db.refresh(role);return out({"roleId":role.id,"setIds":role.material_set_ids or []},"角色素材集关联已更新")
+ role.material_set_ids=set_ids;role.material_dirty=True;db.commit();db.refresh(role)
+ if set_ids:enqueue_build_llm_worker(run_material_embeddings,set_ids)
+ return out({"roleId":role.id,"setIds":role.material_set_ids or []},"角色素材集关联已更新")
 @app.post("/api/role-material-roles/{role_id}/refresh")
 def material_role_refresh(role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id)
  if role.material_update_status in {"queued","running"}:return out(work_role(role),"角色正在更新")
  if not role.material_set_ids:raise HTTPException(400,"请先关联至少一个素材集")
- role.material_update_status,role.material_update_error="queued","";db.commit();db.refresh(role);enqueue_build_llm_worker(run_material_role_refresh,role.id);return out(work_role(role),"角色更新已开始")
+ role.material_update_status,role.material_update_error="queued","";db.commit();db.refresh(role);enqueue_build_llm_worker(run_material_role_refresh,role.id)
+ return out(work_role(role),"角色更新已开始")
 @app.get("/api/role-material-roles/{role_id}/links")
 def material_role_links(role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);rows=db.query(models.RoleMaterialLink).filter_by(role_id=role.id).all();return out([{"id":row.id,"excerptId":row.excerpt_id,"usages":row.usages or [],"confirmed":row.confirmed,"note":row.note} for row in rows])
@@ -874,6 +969,99 @@ def work_role_for_work(db,work,role_id):
  role=db.query(models.WorkRole).filter_by(id=role_id,work_id=work.id).first()
  if not role:raise HTTPException(404,"角色卡不存在")
  return role
+
+def chat_contact_data(db,role,source):
+ owner=db.query(models.Work).filter_by(id=role.work_id).first()
+ chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
+ history=normalize_role_chat_history(chat.history) if chat else []
+ last=next((item for item in reversed(history) if str(item.get("content") or "").strip()),None)
+ return {"id":f"{source}:{role.id}","roleId":role.id,"source":source,"name":role.name,"aliases":role.aliases or [],"identity":role.identity or "","background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","workTitle":owner.title if owner and source=="plot" else "角色素材库","ownerWorkId":owner.id if owner else "","imageUrl":work_role(role).get("imageUrl",""),"hasSession":bool(chat),"lastMessage":str(last.get("content") or "") if last else "","updatedAt":chat.updated_at.isoformat() if chat and chat.updated_at else None}
+
+def chat_contact_for_work(db,work,contact_id,current_user):
+ source,separator,role_id=contact_id.partition(":")
+ if not separator or source not in {"plot","material"} or not role_id:raise HTTPException(404,"聊天联系人不存在")
+ if source=="material":
+  owner=role_material_library(db,current_user)
+  role=db.query(models.WorkRole).filter_by(id=role_id,work_id=owner.id).first()
+ else:
+  role=db.query(models.WorkRole).join(models.Work,models.Work.id==models.WorkRole.work_id).filter(models.WorkRole.id==role_id,models.Work.platform_user_id==current_user.platform_user_id,models.Work.work_type!=ROLE_MATERIAL_LIBRARY_TYPE).first()
+ if not role:raise HTTPException(404,"聊天联系人不存在")
+ owner=db.query(models.Work).filter_by(id=role.work_id).first() if source=="plot" else owner
+ return role,owner,source
+
+@app.get("/api/works/{work_id}/chat/contacts")
+def work_chat_contacts(work_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user)
+ library=role_material_library(db,current_user)
+ # 角色素材库本身不是作品，不应把同一批素材角色再次当作“剧情角色”返回。
+ plot_query=db.query(models.WorkRole).join(models.Work,models.Work.id==models.WorkRole.work_id).filter(models.Work.platform_user_id==current_user.platform_user_id,models.Work.work_type!=ROLE_MATERIAL_LIBRARY_TYPE)
+ if work.id!=library.id:
+  plot_query=plot_query.filter(models.WorkRole.work_id==work.id)
+ else:
+  # 素材角色聊天只带入已经开启唯一会话的剧情角色，避免把全部剧情角色当成可选联系人。
+  plot_query=plot_query.join(models.WorkRoleChatSession,models.WorkRoleChatSession.role_id==models.WorkRole.id)
+ rows=[chat_contact_data(db,row,"plot") for row in plot_query.all()]
+ rows.extend(chat_contact_data(db,row,"material") for row in db.query(models.WorkRole).filter_by(work_id=library.id).all())
+ rows.sort(key=lambda item:(item["updatedAt"] is not None,item["updatedAt"] or ""),reverse=True)
+ return out(rows,"统一聊天联系人")
+
+@app.get("/api/works/{work_id}/chat/contacts/{contact_id}")
+def work_chat_contact_get(work_id:str,contact_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
+ if not chat:raise HTTPException(404,"该角色尚未建立会话")
+ return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"角色唯一会话")
+
+@app.post("/api/works/{work_id}/chat/contacts/{contact_id}")
+def work_chat_contact_create(work_id:str,contact_id:str,body:WorkRoleChatCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user)
+ if db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first():raise HTTPException(409,"该角色已有唯一会话")
+ chat=models.WorkRoleChatSession(role_id=role.id,user_setting=body.user_setting.strip());db.add(chat);db.commit();db.refresh(chat)
+ return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"角色唯一会话已创建")
+
+@app.patch("/api/works/{work_id}/chat/contacts/{contact_id}")
+def work_chat_contact_update(work_id:str,contact_id:str,body:WorkRoleChatCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
+ if not chat:raise HTTPException(404,"该角色尚未建立会话")
+ chat.user_setting=body.user_setting.strip();db.commit();db.refresh(chat);return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"聊天设定已保存")
+
+@app.delete("/api/works/{work_id}/chat/contacts/{contact_id}")
+def work_chat_contact_delete(work_id:str,contact_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role,_,_=chat_contact_for_work(db,work,contact_id,current_user);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
+ if not chat:raise HTTPException(404,"该角色尚未建立会话")
+ db.delete(chat);db.commit();return out({"id":contact_id},"角色会话已删除")
+
+@app.post("/api/works/{work_id}/chat/contacts/{contact_id}/reset")
+def work_chat_contact_reset(work_id:str,contact_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
+ if not chat:raise HTTPException(404,"该角色尚未建立会话")
+ chat.history=[];chat.turn=0;chat.memory_summary="";chat.summary_cursor=0;db.commit();db.refresh(chat)
+ return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"唯一会话已重置")
+
+@app.post("/api/works/{work_id}/chat/contacts/{contact_id}/turn")
+async def work_chat_contact_turn(work_id:str,contact_id:str,body:RoleConversationTurnRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role,owner,source=chat_contact_for_work(db,work,contact_id,current_user)
+ if source=="plot" and owner.work_type not in {"original_story",ROLE_MATERIAL_LIBRARY_TYPE} and owner.rag_status!="ready":raise HTTPException(409,"请先在来源资料中构建完成角色知识库")
+ chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
+ if not chat:raise HTTPException(404,"该角色尚未建立会话")
+ history=list(chat.history or [])
+ if history and history[-1].get("status")=="generating":raise HTTPException(409,"上一条对话仍在生成中")
+ user_message=role_chat_message("user",body.message.strip())
+ chat.history=history+[user_message,role_chat_message("assistant","",status="generating")];chat.updated_at=datetime.now(timezone.utc);db.commit()
+ try:
+  if source=="material":
+   replies,model=await work_role_material_chat_reply(db,owner,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
+   await persist_material_role_reply(db,chat,history+[user_message],replies,model)
+  else:
+   reply,model=await work_role_chat_reply(db,owner,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
+   chat.history=history+[user_message,role_chat_message("assistant",reply,model=model)]
+  chat.turn+=1;await compact_role_chat_memory(db,chat,role);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat)
+  return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"角色回复完成")
+ except Exception as exc:
+  db.rollback();chat=db.get(models.WorkRoleChatSession,chat.id)
+  if chat:
+   failed_history=list(chat.history or [])
+   if failed_history and failed_history[-1].get("status")=="generating":chat.history=failed_history[:-1]+[role_chat_message("assistant","",status="failed",error=str(exc))];chat.updated_at=datetime.now(timezone.utc);db.commit()
+  raise HTTPException(502,f"角色回复失败：{exc}") from exc
 def validate_work_role_memory(db,work,chapter):
  if work.work_type in {"original_story",ROLE_MATERIAL_LIBRARY_TYPE}:
   if chapter:raise HTTPException(400,"原创故事暂不支持章节记忆点")
@@ -901,10 +1089,10 @@ def work_roles(work_id:str,current_user:CurrentUser=Depends(get_current_user),db
  w=owned(db,work_id,current_user);chats={row.role_id:row for row in db.query(models.WorkRoleChatSession).join(models.WorkRole).filter(models.WorkRole.work_id==w.id).all()};return out([{**work_role(row),"hasChat":row.id in chats,"chatUpdatedAt":chats[row.id].updated_at.isoformat() if row.id in chats and chats[row.id].updated_at else None} for row in db.query(models.WorkRole).filter_by(work_id=w.id).order_by(models.WorkRole.updated_at.desc()).all()],"作品角色卡")
 @app.post("/api/works/{work_id}/roles")
 def work_role_create(work_id:str,body:WorkRoleUpsertRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip();role=models.WorkRole(work_id=w.id,name=name,aliases=clean_work_role_aliases(name,body.aliases),identity=body.identity.strip(),personality=body.personality.strip(),speech_style=body.speech_style.strip(),appearance=body.appearance.strip(),background=body.background.strip(),memory_chapter=body.memory_chapter,source_kind="material" if w.work_type==ROLE_MATERIAL_LIBRARY_TYPE else "source",dialogue_examples=body.dialogue_examples[:12]);db.add(role);db.commit();db.refresh(role);return out(work_role(role),"角色卡已创建")
+ w=owned(db,work_id,current_user);validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip();source_kind="material" if w.work_type==ROLE_MATERIAL_LIBRARY_TYPE else "source";role=models.WorkRole(work_id=w.id,name=name,aliases=clean_work_role_aliases(name,body.aliases),identity=body.identity.strip(),personality=body.personality.strip(),speech_style=body.speech_style.strip(),appearance=body.appearance.strip(),background=body.background.strip(),memory_chapter=body.memory_chapter,source_kind=source_kind,dialogue_examples=[] if source_kind=="material" else body.dialogue_examples[:12]);db.add(role);db.commit();db.refresh(role);return out(work_role(role),"角色卡已创建")
 @app.patch("/api/works/{work_id}/roles/{role_id}")
 def work_role_update(work_id:str,role_id:str,body:WorkRoleUpsertRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);validate_work_role_memory(db,w,body.memory_chapter);memory_changed=role.memory_chapter!=body.memory_chapter;name=body.name.strip();role.name,role.aliases,role.identity,role.personality,role.speech_style,role.appearance,role.background,role.memory_chapter,role.dialogue_examples,role.material_dirty=name,clean_work_role_aliases(name,body.aliases),body.identity.strip(),body.personality.strip(),body.speech_style.strip(),body.appearance.strip(),body.background.strip(),body.memory_chapter,body.dialogue_examples[:12],False
+ w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);validate_work_role_memory(db,w,body.memory_chapter);memory_changed=role.memory_chapter!=body.memory_chapter;name=body.name.strip();role.name,role.aliases,role.identity,role.personality,role.speech_style,role.appearance,role.background,role.memory_chapter,role.dialogue_examples,role.material_dirty=name,clean_work_role_aliases(name,body.aliases),body.identity.strip(),body.personality.strip(),body.speech_style.strip(),body.appearance.strip(),body.background.strip(),body.memory_chapter,[] if role.source_kind=="material" else body.dialogue_examples[:12],False
  if memory_changed:
   chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
   if chat:chat.history=[];chat.turn=0;chat.memory_summary="";chat.summary_cursor=0
@@ -965,16 +1153,23 @@ async def work_role_chat_turn(work_id:str,role_id:str,body:RoleConversationTurnR
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
  history=list(chat.history or [])
  if history and history[-1].get("status")=="generating":raise HTTPException(409,"上一条对话仍在生成中")
- chat.history=history+[{"role":"user","content":body.message.strip()},{"role":"assistant","content":"","status":"generating"}];chat.updated_at=datetime.now(timezone.utc);db.commit();events:Queue=Queue();enqueue_interactive_llm_worker(generate_work_role_chat_turn,chat.id,events)
- def sse(event,data):return f"event: {event}\ndata: {json.dumps(data,ensure_ascii=False)}\n\n"
- async def stream():
-  while True:
-   try:event,data=events.get_nowait()
-   except Empty:await asyncio.sleep(.08);continue
-   if event=="chunk":yield sse("chunk",{"content":data})
-   elif event=="done":yield sse("done",{"session":data});return
-   else:yield sse("error",{"message":data});return
- return StreamingResponse(stream(),media_type="text/event-stream",headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+ user_message=role_chat_message("user",body.message.strip())
+ chat.history=history+[user_message,role_chat_message("assistant","",status="generating")];chat.updated_at=datetime.now(timezone.utc);db.commit()
+ try:
+  if role.source_kind=="material":
+   replies,model=await work_role_material_chat_reply(db,w,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
+   await persist_material_role_reply(db,chat,history+[user_message],replies,model)
+  else:
+   reply,model=await work_role_chat_reply(db,w,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
+   chat.history=history+[user_message,role_chat_message("assistant",reply,model=model)]
+  chat.turn+=1;await compact_role_chat_memory(db,chat,role);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat)
+  return out(role_conversation(chat,True),"角色回复完成")
+ except Exception as exc:
+  db.rollback();chat=db.get(models.WorkRoleChatSession,chat.id)
+  if chat:
+   failed_history=list(chat.history or [])
+   if failed_history and failed_history[-1].get("status")=="generating":chat.history=failed_history[:-1]+[role_chat_message("assistant","",status="failed",error=str(exc))];chat.updated_at=datetime.now(timezone.utc);db.commit()
+  raise HTTPException(502,f"角色回复失败：{exc}") from exc
 @app.patch("/api/works/{work_id}")
 def work_update(work_id:str,body:WorkUpdateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user)
