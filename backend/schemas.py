@@ -16,6 +16,7 @@ class UserProfileUpdateRequest(RoleConversationPlayerProfile):pass
 class RoleConversationTurnRequest(BaseModel):message:str=Field(min_length=1,max_length=4000)
 class WorkRoleUpsertRequest(BaseModel):name:str=Field(min_length=1,max_length=80);aliases:list[str]=Field(default_factory=list,max_length=20);identity:str="";personality:str="";speech_style:str="";appearance:str="";background:str="";memory_chapter:int=Field(default=0,ge=0);dialogue_examples:list[dict]=Field(default_factory=list,max_length=12)
 class WorkRoleExtractRequest(BaseModel):name:str=Field(min_length=1,max_length=80);aliases:list[str]=Field(default_factory=list,max_length=20);memory_chapter:int=Field(ge=1)
+class WorkRoleEvidencePreviewRequest(BaseModel):name:str=Field(min_length=1,max_length=80);aliases:list[str]=Field(default_factory=list,max_length=20)
 class WorkRoleChatCreateRequest(BaseModel):user_setting:str=Field(default="",max_length=500)
 class RoleMaterialSetRequest(BaseModel):name:str=Field(min_length=1,max_length=160);self_speaker_name:str|None=Field(default=None,max_length=160)
 class RoleMaterialImageReorderRequest(BaseModel):image_ids:list[str]=Field(min_length=1,max_length=200)

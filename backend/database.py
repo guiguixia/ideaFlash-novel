@@ -216,3 +216,15 @@ def run_schema_migrations():
             if "embedding_source_hash" not in columns:
                 connection.exec_driver_sql("ALTER TABLE role_material_images ADD COLUMN embedding_source_hash VARCHAR(64) NOT NULL DEFAULT ''")
             connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (23, CURRENT_TIMESTAMP)")
+        role_extraction_async=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 24").first()
+        if not role_extraction_async:
+            columns={column["name"] for column in inspect(engine).get_columns("work_roles")}
+            for name,definition in {
+                "extraction_status":"VARCHAR(20) NOT NULL DEFAULT 'idle'",
+                "extraction_stage":"VARCHAR(80) NOT NULL DEFAULT ''",
+                "extraction_error":"TEXT NOT NULL DEFAULT ''",
+                "extraction_task_id":"VARCHAR(32) NOT NULL DEFAULT ''",
+                "extraction_draft":"JSON NOT NULL DEFAULT '{}'",
+            }.items():
+                if name not in columns:connection.exec_driver_sql(f"ALTER TABLE work_roles ADD COLUMN {name} {definition}")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (24, CURRENT_TIMESTAMP)")

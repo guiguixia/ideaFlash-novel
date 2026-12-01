@@ -101,6 +101,165 @@ async def retrieve_work_role_knowledge(db:Session,work:Work,memory_chapter:int,m
   ranked.append((semantic+min(keyword,4)*.08+(0.04 if role_name in row.content else 0),row))
  ranked.sort(key=lambda item:item[0],reverse=True)
  return [{"chapter":row.source_segment_order,"title":row.source_title,"content":row.content,"score":round(score,4)} for score,row in ranked[:limit]]
+
+
+_ROLE_EXTRACTION_QUERIES = {
+ "appearance": "角色的直接外貌描写、服饰、发型、体态、面容、身体特征和外观变化",
+ "personality": "角色反复表现出的性格、态度、行为倾向、价值判断和处事方式",
+ "background": "角色明确的身份、经历、家庭、关系、处境、目标和已经发生的事实",
+ "dialogue": "角色本人实际说过的对白、称呼、语气、句式、口头表达和回复节奏",
+}
+_ROLE_EXTRACTION_LEXICON = {
+ "appearance": "头发 发色 眼睛 目光 面容 脸 眉 身材 体态 皮肤 衣 袍 甲 裙 装束 容貌 长相 发型 身高",
+ "personality": "性格 脾气 语气 冷淡 温柔 坚定 狡黠 冷漠 坚强 善良 嫉妒 生气 微笑 大笑 沉默 认真 嘲讽",
+ "background": "身份 出身 家族 师父 师傅 父亲 母亲 朋友 伙伴 兄弟 姐妹 仇人 经历 曾经 来自 负责 关系 目的",
+ "dialogue": "说道 说道： 说： 问道 回答 喊道 轻声 冷声 笑道 心道 传音 点头 摇头",
+}
+
+
+def _role_extraction_term_positions(content: str, terms: list[str]) -> list[int]:
+    positions: list[int] = []
+    for term in terms:
+        if not term:
+            continue
+        start = 0
+        while True:
+            index = content.find(term, start)
+            if index < 0:
+                break
+            positions.append(index)
+            start = index + max(1, len(term))
+    return positions
+
+
+def _role_extraction_score(content: str, terms: list[str], category: str, semantic: float) -> float:
+    """与 role-evidence-rerank 实验统一的混合评分公式。"""
+    windows = []
+    for term in terms:
+        start = 0
+        while term:
+            index = content.casefold().find(term.casefold(), start)
+            if index < 0:
+                break
+            windows.append(content[max(0, index - 280): index + len(term) + 280])
+            start = index + len(term)
+    window = max(windows, key=len) if windows else content
+    role_hits = [term for term in terms if term and term.casefold() in window.casefold()]
+    appearance_hits = [word for word in _ROLE_EXTRACTION_LEXICON["appearance"].split() if word in window]
+    personality_hits = [word for word in _ROLE_EXTRACTION_LEXICON["personality"].split() if word in window]
+    category_hits = [word for word in _ROLE_EXTRACTION_LEXICON[category].split() if word in window]
+    score = semantic * 5 + len(appearance_hits) * 0.5 + len(personality_hits) * 0.5
+    score += len(role_hits) * 2
+    if appearance_hits and personality_hits:
+        score += 2
+    if category not in {"appearance", "personality"}:
+        score += len(category_hits) * 0.5
+    return score
+
+
+async def retrieve_work_role_extraction_evidence_by_field(
+    db: Session,
+    work: Work,
+    memory_chapter: int,
+    name: str,
+    aliases: list[str] | None = None,
+    limit_per_category: int = 6,
+) -> dict[str, list[dict]]:
+    """按字段召回角色证据，供异步角色卡提取使用。
+
+    召回范围严格限制在记忆章节以前。角色名/别名命中及其相邻 chunk 用来保证
+    角色归属，embedding 负责字段相关性排序；未配置 embedding 时退化为同样的
+    角色命中 + 通用字段词排序。该函数只返回原文证据，不生成或改写内容。
+    """
+    if not memory_chapter:
+        return {key: [] for key in _ROLE_EXTRACTION_QUERIES}
+    rows = (
+        db.query(RagSourceChunk)
+        .filter(
+            RagSourceChunk.work_id == work.id,
+            RagSourceChunk.source_segment_order <= memory_chapter,
+        )
+        .order_by(RagSourceChunk.source_segment_order, RagSourceChunk.chunk_order)
+        .all()
+    )
+    empty = {key: [] for key in _ROLE_EXTRACTION_QUERIES}
+    evidence_source = "rag"
+    # RAG 尚未构建时直接使用章节切片。切片格式与 RagSourceChunk 保持一致，
+    # 后续按字段排序不需要感知数据来自索引还是来源资料。
+    if not rows:
+        evidence_source = "source_segment"
+        segments = (
+            db.query(SourceSegment)
+            .filter(
+                SourceSegment.work_id == work.id,
+                SourceSegment.sequence <= memory_chapter,
+            )
+            .order_by(SourceSegment.sequence)
+            .all()
+        )
+        rows = [
+            {
+                "source_segment_order": segment.sequence,
+                "source_title": segment.title or "",
+                "chunk_order": chunk_order,
+                "content": content,
+                "embedding": [],
+            }
+            for segment in segments
+            for chunk_order, content in enumerate(_source_chunks(segment.content, size=900, overlap=120))
+        ]
+    if not rows:
+        return empty
+    terms = [name, *(aliases or [])]
+    def value(row, key, default=""):
+        return row.get(key, default) if isinstance(row, dict) else getattr(row, key, default)
+
+    positions = [_role_extraction_term_positions(value(row, "content", "") or "", terms) for row in rows]
+    hit_indexes = {index for index, item in enumerate(positions) if item}
+    if not hit_indexes:
+        return empty
+    # 包含命中 chunk 的前后文，允许“他/她/该角色”这类紧邻描写参与证据排序。
+    candidate_indexes = {
+        neighbour
+        for index in hit_indexes
+        for neighbour in range(max(0, index - 1), min(len(rows), index + 2))
+    }
+    candidate_rows = [(index, rows[index]) for index in sorted(candidate_indexes)]
+    config = db.get(LLMConfig, 1)
+    query_vectors: dict[str, list[float]] = {}
+    if config and config.embedding_api_key and config.embedding_base_url and config.embedding_model:
+        try:
+            vectors = await _embed(
+                config,
+                [f"角色：{name}\n寻找：{query}" for query in _ROLE_EXTRACTION_QUERIES.values()],
+            )
+            query_vectors = dict(zip(_ROLE_EXTRACTION_QUERIES, vectors))
+        except Exception:
+            # embedding 是增强排序，不应阻断角色卡草稿；下面会使用词法排序。
+            logger.warning("ROLE_EXTRACTION_EMBEDDING_FALLBACK work_id=%s role=%s", work.id, name)
+    result: dict[str, list[dict]] = {}
+    for category in _ROLE_EXTRACTION_QUERIES:
+        query_vector = query_vectors.get(category)
+        ranked: list[tuple[float, int, RagSourceChunk]] = []
+        for index, row in candidate_rows:
+            content = value(row, "content", "") or ""
+            semantic = _cosine(query_vector, value(row, "embedding", []) or []) if query_vector else 0.0
+            score = _role_extraction_score(content, terms, category, semantic)
+            ranked.append((score, index, row))
+        ranked.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+        result[category] = [
+            {
+                "chapter": value(row, "source_segment_order", 0),
+                "title": value(row, "source_title", ""),
+                "chunk": value(row, "chunk_order", 0),
+                "content": value(row, "content", ""),
+                "score": round(score, 4),
+                "source": evidence_source,
+            }
+            for score, _, row in ranked[: max(1, limit_per_category)]
+        ]
+    return result
+
 def _retrieved_knowledge_lines(items:list[dict]):
  """把检索命中压缩为 Prompt 可引用的短原文证据。"""
  return "\n".join(f"- 第 {item['chapter']} 节《{item['title']}》：{item['content'][:500]}" for item in items) or "- （未检索到可用的副本前原文依据。）"

@@ -30,10 +30,14 @@ type Role = {
   appearance: string;
   background: string;
   memoryChapter: number;
+  sourceKind: "source" | "material";
   imageUrl: string;
   hasChat: boolean;
   updatedAt?: string;
   chatUpdatedAt?: string;
+  extractionStatus?: "idle" | "queued" | "running" | "completed" | "failed";
+  extractionStage?: string;
+  extractionError?: string;
 };
 type Segment = { sequence: number; title: string };
 type Page = { items: Segment[]; totalPages: number };
@@ -45,7 +49,7 @@ type Chat = {
   history: { role: "user" | "assistant"; content: string; status?: string }[];
 };
 type Evidence = { sequence: number; title: string };
-type Draft = Omit<Role, "id" | "imageUrl" | "hasChat">;
+type Draft = Omit<Role, "id" | "imageUrl" | "hasChat" | "sourceKind">;
 
 const empty: Draft = {
   name: "",
@@ -109,6 +113,9 @@ export function WorkRoles({
   );
   const fileRef = useRef<HTMLInputElement>(null);
   const chatHistoryRef = useRef<HTMLDivElement>(null);
+  const selectedIdRef = useRef<string | null>(null);
+
+  selectedIdRef.current = selected?.id || null;
 
   useEffect(() => {
     if (chatMode === undefined) return;
@@ -118,10 +125,39 @@ export function WorkRoles({
   const load = async () => {
     const items = await kernelGet<Role[]>(`/api/works/${workId}/roles`);
     setRoles(items);
-    if (selected)
-      setSelected(items.find((item) => item.id === selected.id) || null);
+    const selectedId = selectedIdRef.current;
+    if (selectedId) {
+      const next = items.find((item) => item.id === selectedId) || null;
+      setSelected(next);
+      if (next && (next.extractionStatus === "queued" || next.extractionStatus === "running" || next.extractionStatus === "completed")) {
+        setDraft({
+          name: next.name,
+          aliases: next.aliases || [],
+          identity: next.identity || "",
+          personality: next.personality || "",
+          speechStyle: next.speechStyle || "",
+          appearance: next.appearance || "",
+          background: next.background || "",
+          memoryChapter: next.memoryChapter,
+        });
+        setAliasInput(aliasesText(next.aliases || []));
+      }
+    }
     return items;
   };
+
+  const extractionPending = roles.some(
+    (role) =>
+      role.extractionStatus === "queued" || role.extractionStatus === "running",
+  );
+
+  useEffect(() => {
+    if (!extractionPending) return;
+    const timer = window.setInterval(() => {
+      void load().catch((reason) => setError(failure(reason)));
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [extractionPending, workId]);
 
   useEffect(() => {
     if (roleTab !== "chat" || selected || !initialRoleId || !roles.length) return;
@@ -240,6 +276,25 @@ export function WorkRoles({
     );
   };
 
+  const retryExtraction = async (role: Role) => {
+    try {
+      setBusy(true);
+      const next = await kernelPost<Role>(
+        `/api/works/${workId}/roles/${role.id}/extract/retry`,
+        {},
+      );
+      setRoles((current) =>
+        current.map((item) => (item.id === next.id ? next : item)),
+      );
+      if (selected?.id === next.id) setSelected(next);
+      setError("");
+    } catch (reason) {
+      setError(failure(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   useEffect(() => {
     if (
       roleTab !== "create" ||
@@ -277,7 +332,7 @@ export function WorkRoles({
     if (!draft.name.trim() || !draft.memoryChapter) return;
     try {
       setBusy(true);
-      const result = await kernelPost<Draft & { evidence: Evidence[] }>(
+      const result = await kernelPost<Role>(
         `/api/works/${workId}/roles/extract`,
         {
           name: draft.name.trim(),
@@ -285,17 +340,22 @@ export function WorkRoles({
           memory_chapter: draft.memoryChapter,
         },
       );
-      setDraft((current) => ({
-        ...current,
-        aliases: result.aliases,
-        background: result.background,
-        appearance: result.appearance,
-        personality: result.personality,
-        speechStyle: result.speechStyle,
-      }));
-      setAliasInput(aliasesText(result.aliases));
-      setEvidence(result.evidence);
-      setCreating(true);
+      const items = await load();
+      const created = items.find((item) => item.id === result.id) || result;
+      setSelected(created);
+      setDraft({
+        name: created.name,
+        aliases: created.aliases || [],
+        identity: created.identity || "",
+        personality: created.personality || "",
+        speechStyle: created.speechStyle || "",
+        appearance: created.appearance || "",
+        background: created.background || "",
+        memoryChapter: created.memoryChapter,
+      });
+      setAliasInput(aliasesText(created.aliases || []));
+      setEvidence([]);
+      setCreating(false);
       setCreateDialog(false);
       setError("");
     } catch (reason) {
@@ -308,6 +368,11 @@ export function WorkRoles({
   const save = async () => {
     try {
       setBusy(true);
+      const memoryChanged = Boolean(
+        selected &&
+          selected.sourceKind === "source" &&
+          Number(draft.memoryChapter) !== selected.memoryChapter,
+      );
       const payload = {
         ...draft,
         aliases: parseAliases(aliasInput),
@@ -321,7 +386,24 @@ export function WorkRoles({
           )
         : await kernelPost<Role>(`/api/works/${workId}/roles`, payload);
       const items = await load();
-      await select(items.find((item) => item.id === role.id) || role);
+      const savedRole = items.find((item) => item.id === role.id) || role;
+      await select(savedRole);
+      if (memoryChanged && savedRole.sourceKind === "source") {
+        const shouldExtract = window.confirm(
+          "记忆截至章节已修改。是否立即按新的章节范围重新提取角色信息？",
+        );
+        if (shouldExtract) {
+          const next = await kernelPost<Role>(
+            `/api/works/${workId}/roles/${savedRole.id}/extract/retry`,
+            {},
+          );
+          setRoles((current) =>
+            current.map((item) => (item.id === next.id ? next : item)),
+          );
+          setSelected(next);
+          setError("");
+        }
+      }
       setError("");
     } catch (reason) {
       setError(failure(reason));
@@ -533,6 +615,8 @@ export function WorkRoles({
 
   const editing =
     roleTab === "create" ? creating || !!selected : !!(selected && chat);
+  const extracting =
+    selected?.extractionStatus === "queued" || selected?.extractionStatus === "running";
   const byUpdatedAt = (
     left: Role,
     right: Role,
@@ -587,7 +671,7 @@ export function WorkRoles({
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center justify-between gap-2"><span className="truncate font-medium">
                     {role.name}
-                  </span><span className={`text-[11px] ${selected?.id === role.id && roleTab === "chat" ? "text-white/80" : "text-muted-foreground"}`}>{roleTab === "chat" ? (role.chatUpdatedAt ? new Date(role.chatUpdatedAt).toLocaleDateString() : "") : ""}</span></span>
+                  </span><span className={`text-[11px] ${selected?.id === role.id && roleTab === "chat" ? "text-white/80" : "text-muted-foreground"}`}>{role.extractionStatus === "queued" || role.extractionStatus === "running" ? "提取中…" : roleTab === "chat" ? (role.chatUpdatedAt ? new Date(role.chatUpdatedAt).toLocaleDateString() : "") : ""}</span></span>
                   <span className={`mt-0.5 block truncate text-xs ${selected?.id === role.id && roleTab === "chat" ? "text-white/80" : "text-muted-foreground"}`}>{roleTab === "chat" ? "点击继续聊天" : role.aliases.length ? `别名：${aliasesText(role.aliases)}` : "作品设定"}</span>
                 </span>
               </button>
@@ -652,7 +736,15 @@ export function WorkRoles({
                   <p className="text-xs font-semibold text-brand">
                     作品级角色卡
                   </p>
-                  <h2 className="mt-1 text-xl font-semibold">{draft.name}</h2>
+                  <h2 className="mt-1 flex items-center gap-2 text-xl font-semibold">
+                    {draft.name}
+                    {extracting && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-2 py-1 text-xs font-medium text-brand">
+                        <span className="size-3 animate-spin rounded-full border-2 border-brand/30 border-t-brand" />
+                        {selected?.extractionStage || "提取中"}
+                      </span>
+                    )}
+                  </h2>
                   <p className="mt-1 text-sm text-muted-foreground">
                     {draft.aliases.length
                       ? `别名：${aliasesText(draft.aliases)}${draft.memoryChapter ? " · " : ""}`
@@ -664,17 +756,11 @@ export function WorkRoles({
                         : "作品设定"}
                   </p>
                 </div>
-                <button
-                  disabled={
-                    busy ||
-                    !draft.name.trim() ||
-                    (creating && evidence.length === 0)
-                  }
-                  onClick={() => void save()}
-                  className="rounded-lg bg-foreground px-3 py-2 text-sm text-primary-foreground disabled:opacity-50"
-                >
-                  保存角色卡
-                </button>
+                {selected && !extracting && (
+                  <span className="text-xs text-muted-foreground">
+                    修改内容后会自动保存
+                  </span>
+                )}
               </header>
               {roleTab === "create" && evidence.length > 0 && (
                 <p className="mt-4 rounded-lg border border-brand-border bg-brand-soft px-3 py-2 text-xs text-muted-foreground">
@@ -688,6 +774,22 @@ export function WorkRoles({
                 </p>
               )}
 
+              {selected?.extractionStatus === "failed" && (
+                <div className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm">
+                  <span className="text-destructive">
+                    {selected.extractionError || "角色信息提取失败"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void retryExtraction(selected)}
+                    className="shrink-0 rounded-lg border border-destructive/30 px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10 disabled:opacity-50"
+                  >
+                    重新提取
+                  </button>
+                </div>
+              )}
+
               <div
                 className={
                   roleTab === "create"
@@ -698,13 +800,17 @@ export function WorkRoles({
                 {(["background", "appearance"] as const).map((key) => (
                   <label key={key} className="text-sm">
                     {key === "background" ? "背景" : "外貌"}
-                    <textarea
-                      value={draft[key]}
+                      <textarea
+                        value={draft[key]}
                       onChange={(event) =>
                         setDraft({ ...draft, [key]: event.target.value })
                       }
+                      onBlur={() => {
+                        if (selected && !extracting) void save();
+                      }}
                       rows={4}
-                      className="mt-1 w-full rounded-lg border bg-surface px-3 py-2"
+                        disabled={extracting}
+                        className="mt-1 w-full rounded-lg border bg-surface px-3 py-2 disabled:cursor-wait disabled:opacity-60"
                     />
                   </label>
                 ))}
@@ -714,13 +820,17 @@ export function WorkRoles({
                   记忆截至章节
                   <select
                     value={draft.memoryChapter}
+                    disabled={extracting}
                     onChange={(event) =>
                       setDraft({
                         ...draft,
                         memoryChapter: Number(event.target.value),
                       })
                     }
-                    className="mt-1 w-full rounded-lg border bg-surface px-3 py-2"
+                    onBlur={() => {
+                      if (selected && !extracting) void save();
+                    }}
+                    className="mt-1 w-full rounded-lg border bg-surface px-3 py-2 disabled:cursor-wait disabled:opacity-60"
                   >
                     <option value={0}>请选择章节</option>
                     {segments.map((segment) => (
@@ -988,13 +1098,14 @@ export function WorkRoles({
                     记忆截至章节
                     <select
                       value={draft.memoryChapter}
+                      disabled={extracting}
                       onChange={(event) =>
                         setDraft({
                           ...draft,
                           memoryChapter: Number(event.target.value),
                         })
                       }
-                      className="mt-1 w-full rounded-lg border bg-surface px-3 py-2"
+                      className="mt-1 w-full rounded-lg border bg-surface px-3 py-2 disabled:cursor-wait disabled:opacity-60"
                     >
                       <option value={0}>请选择章节</option>
                       {segments.map((segment) => (

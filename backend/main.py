@@ -16,12 +16,13 @@ from emotions import FIXED_EMOTION_META,FIXED_EMOTION_SLOTS,configured_emotion_s
 from auth import CurrentUser,get_current_user
 from database import Base,SessionLocal,engine,get_db,reset_legacy_schema,run_schema_migrations
 from schemas import *
-from services import QWEN3_VL_BASE_URL,QWEN3_VL_MODEL,_json_completion,_narration_completion,build_experience_snapshot,build_role_material_embeddings,build_work_rag_index,compact_role_chat_memory,experience_role_cards,generate_role_image,generate_scene_image,narrate,narrate_stream,private_json_completion,recognize_role_material_image,snapshot,split_source_document,work_rag_index_progress,work_role_chat_reply,work_role_chat_reply_stream,work_role_material_chat_reply
+from services import QWEN3_VL_BASE_URL,QWEN3_VL_MODEL,_json_completion,_narration_completion,build_experience_snapshot,build_role_material_embeddings,build_work_rag_index,compact_role_chat_memory,experience_role_cards,generate_role_image,generate_scene_image,narrate,narrate_stream,private_json_completion,recognize_role_material_image,retrieve_work_role_extraction_evidence_by_field,snapshot,split_source_document,work_rag_index_progress,work_role_chat_reply,work_role_chat_reply_stream,work_role_material_chat_reply
 from trace import TraceMiddleware,trace_id
 from wechat_channel import WeChatChannel
 from work_transfer import export_work,import_work,task_data
 from prompts.role_chat import render_role_proactive_decision_prompt
 from prompts.role_material import render_role_material_draft_prompt,render_role_material_refresh_prompt
+from prompts.role_extract import render_work_role_extraction_prompt
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 NOVEL_DATA_DIR=Path(os.getenv("NOVEL_DATA_DIR") or Path(__file__).resolve().parent / "data")
 ROLE_ASSET_DIR=NOVEL_DATA_DIR / "role-cards";ROLE_ASSET_DIR.mkdir(parents=True,exist_ok=True)
@@ -77,6 +78,15 @@ def recover_interrupted_transfer_tasks():
   if rows:db.commit()
  finally:db.close()
 recover_interrupted_transfer_tasks()
+def recover_interrupted_work_role_extractions():
+ db=SessionLocal()
+ try:
+  rows=db.query(models.WorkRole).filter(models.WorkRole.extraction_status.in_(("queued","running"))).all()
+  for row in rows:
+   row.extraction_status="failed";row.extraction_stage="failed";row.extraction_error="角色卡提取被服务重启中断，请点击重试"
+  if rows:db.commit()
+ finally:db.close()
+recover_interrupted_work_role_extractions()
 app=FastAPI(title="Story Experience API",version="1.0.0");app.add_middleware(TraceMiddleware);app.add_middleware(CORSMiddleware,allow_origins=["http://127.0.0.1:5179","http://localhost:5179","null"],allow_credentials=True,allow_methods=["*"],allow_headers=["*"]);app.mount("/uploads/role-cards",StaticFiles(directory=str(ROLE_ASSET_DIR)),name="role-card-assets");app.mount("/uploads/scene-images",StaticFiles(directory=str(SCENE_ASSET_DIR)),name="scene-image-assets");app.mount("/uploads/transfers",StaticFiles(directory=str(TRANSFER_DIR)),name="transfer-assets")
 def out(data=None,msg="ok"):return {"code":0,"data":data,"msg":msg,"traceId":trace_id()}
 def lst(data,msg="ok"):return {"code":0,"list":data,"msg":msg,"traceId":trace_id()}
@@ -166,7 +176,7 @@ def role_conversation(chat,full=False):
  return d
 def work_role(row):
  image_url=f"/uploads/role-cards/{row.image_path}?v={(ROLE_ASSET_DIR/row.image_path).stat().st_mtime_ns}" if row.image_path and (ROLE_ASSET_DIR/row.image_path).exists() else ""
- return {"id":row.id,"name":row.name,"aliases":row.aliases or [],"identity":row.identity,"personality":row.personality,"speechStyle":row.speech_style,"appearance":row.appearance,"background":row.background,"memoryChapter":row.memory_chapter,"imageUrl":image_url,"sourceKind":row.source_kind,"dialogueExamples":row.dialogue_examples or [],"materialDirty":row.material_dirty,"materialSetIds":row.material_set_ids or [],"materialMemory":row.material_memory or "","materialUpdateStatus":row.material_update_status or "idle","materialUpdateError":row.material_update_error or "","updatedAt":row.updated_at.isoformat() if row.updated_at else None}
+ return {"id":row.id,"name":row.name,"aliases":row.aliases or [],"identity":row.identity,"personality":row.personality,"speechStyle":row.speech_style,"appearance":row.appearance,"background":row.background,"memoryChapter":row.memory_chapter,"imageUrl":image_url,"sourceKind":row.source_kind,"dialogueExamples":row.dialogue_examples or [],"materialDirty":row.material_dirty,"materialSetIds":row.material_set_ids or [],"materialMemory":row.material_memory or "","materialUpdateStatus":row.material_update_status or "idle","materialUpdateError":row.material_update_error or "","extractionStatus":row.extraction_status or "idle","extractionStage":row.extraction_stage or "","extractionError":row.extraction_error or "","updatedAt":row.updated_at.isoformat() if row.updated_at else None}
 def seed_role_cards(db,work_id,script):
  if db.query(models.ExperienceRoleCard).filter_by(script_id=script.id).count():return
  for source in experience_role_cards(script.snapshot or {}):
@@ -315,6 +325,49 @@ async def run_work_rag_build(work_id:str):
  try:
   work=db.get(models.Work,work_id)
   if work:await build_work_rag_index(db,work)
+ finally:db.close()
+
+async def run_work_role_extraction(role_id:str):
+ """后台提取作品角色卡；阶段状态每次提交，前端可轮询看到进度。"""
+ db=SessionLocal()
+ role=None
+ try:
+  role=db.get(models.WorkRole,role_id)
+  if not role:return
+  work=db.get(models.Work,role.work_id)
+  if not work:raise RuntimeError("作品不存在")
+  role.extraction_status,role.extraction_stage,role.extraction_error="running","检索原文证据","";db.commit()
+  grouped_evidence=await retrieve_work_role_extraction_evidence_by_field(db,work,role.memory_chapter,role.name,role.aliases or [])
+  evidence=[];prompt_evidence={};seen=set()
+  for field,items in grouped_evidence.items():
+   prompt_items=[]
+   for item in items:
+    prompt_items.append(item)
+    key=(item.get("chapter"),item.get("chunk"),item.get("content","")[:160])
+    if key in seen:continue
+    seen.add(key);evidence.append({**item,"field":field})
+   prompt_evidence[field]=prompt_items
+  if not evidence:raise RuntimeError("记忆范围内未找到姓名或别名的原文证据")
+  role.extraction_stage="提炼角色信息";db.commit()
+  data=await _json_completion(db,render_work_role_extraction_prompt(role.name,role.aliases or [],prompt_evidence),stage=f"work_role_extract:{work.id}:{role.id}")
+  generated={
+   "background":str(data.get("background") or "").strip()[:1200],
+   "appearance":str(data.get("appearance") or "").strip()[:1200],
+   "personality":str(data.get("personality") or "").strip()[:1200],
+   "speechStyle":str(data.get("speechStyle") or "").strip()[:1200],
+   "dialogueExamples":[item for item in (data.get("dialogueExamples") or []) if isinstance(item,dict)][:8],
+   "toConfirm":[str(item).strip()[:200] for item in (data.get("toConfirm") or []) if str(item).strip()][:12],
+   "evidence":[{"sequence":item["chapter"],"title":item["title"]} for item in evidence],
+  }
+  role.extraction_stage="保存角色卡"
+  # 用户确认重新提取后，以本次模型结果覆盖角色卡字段。
+  for attr,key in (("background","background"),("appearance","appearance"),("personality","personality"),("speech_style","speechStyle")):
+   setattr(role,attr,generated[key])
+  role.dialogue_examples=generated["dialogueExamples"]
+  role.extraction_draft=generated;role.extraction_status,role.extraction_stage,role.extraction_error="completed","completed","";db.commit()
+ except Exception as exc:
+  if role:
+   role.extraction_status,role.extraction_stage,role.extraction_error="failed","failed",f"{exc.__class__.__name__}: {exc}"[:500];db.commit()
  finally:db.close()
 
 def story_opening_payload(entry):
@@ -1075,15 +1128,6 @@ def clean_work_role_aliases(name,aliases):
    value=value.strip()
    if value and value!=name and value not in values:values.append(value[:80])
  return values
-def role_extract_evidence(db,work,name,aliases,memory_chapter):
- terms=[name,*aliases]
- rows=db.query(models.SourceSegment).filter(models.SourceSegment.work_id==work.id,models.SourceSegment.sequence<=memory_chapter).order_by(models.SourceSegment.sequence).all()
- hits=[row for row in rows if any(term in row.content for term in terms)]
- if not hits:raise HTTPException(404,"记忆范围内未找到姓名或别名的原文命中")
- first_sequence=hits[0].sequence;recent_start=max(1,memory_chapter-1)
- wanted={row.sequence for row in rows if abs(row.sequence-first_sequence)<=1 or (row.sequence>=recent_start and any(term in row.content for term in terms))}
- selected=[row for row in rows if row.sequence in wanted][:8]
- return [{"sequence":row.sequence,"title":row.title,"content":row.content[:2600]} for row in selected]
 @app.get("/api/works/{work_id}/roles")
 def work_roles(work_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);chats={row.role_id:row for row in db.query(models.WorkRoleChatSession).join(models.WorkRole).filter(models.WorkRole.work_id==w.id).all()};return out([{**work_role(row),"hasChat":row.id in chats,"chatUpdatedAt":chats[row.id].updated_at.isoformat() if row.id in chats and chats[row.id].updated_at else None} for row in db.query(models.WorkRole).filter_by(work_id=w.id).order_by(models.WorkRole.updated_at.desc()).all()],"作品角色卡")
@@ -1108,11 +1152,37 @@ def work_role_delete(work_id:str,role_id:str,current_user:CurrentUser=Depends(ge
 async def work_role_extract(work_id:str,body:WorkRoleExtractRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user)
  if w.work_type=="original_story":raise HTTPException(400,"原创作品没有可供原文提取的章节资料")
- validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip();aliases=clean_work_role_aliases(name,body.aliases);evidence=role_extract_evidence(db,w,name,aliases,body.memory_chapter)
- source="\n\n".join(f"[第{item['sequence']}章 {item['title']}]\n{item['content']}" for item in evidence)
- prompt=f'''你是小说角色卡提炼助手。只依据提供原文提炼角色「{name}」，不能编造或使用原文外信息。\n检索词：{json.dumps([name,*aliases],ensure_ascii=False)}。\n\n原文证据：\n{source}\n\n输出严格 JSON：{{"background":"","appearance":"","personality":"","speechStyle":""}}。\nbackground 写稳定背景、经历与关系；appearance 只写原文明示外貌；personality 写稳定性格；speechStyle 写称呼、句式、措辞与语气。证据不足时用空字符串。每个字段不超过 500 字。'''
- data=await _json_completion(db,prompt,stage=f"work_role_extract:{work_id}:{body.memory_chapter}")
- return out({"name":name,"aliases":aliases,"memoryChapter":body.memory_chapter,"background":str(data.get("background") or "")[:500],"appearance":str(data.get("appearance") or "")[:500],"personality":str(data.get("personality") or "")[:500],"speechStyle":str(data.get("speechStyle") or "")[:500],"evidence":[{"sequence":item["sequence"],"title":item["title"]} for item in evidence]},"角色卡原文信息已提炼")
+ validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip();aliases=clean_work_role_aliases(name,body.aliases)
+ existing=db.query(models.WorkRole).filter_by(work_id=w.id,name=name).filter(models.WorkRole.extraction_status.in_(("queued","running"))).first()
+ if existing:raise HTTPException(409,"该角色卡正在提取中，请稍候")
+ role=models.WorkRole(work_id=w.id,name=name,aliases=aliases,memory_chapter=body.memory_chapter,source_kind="source",extraction_status="queued",extraction_stage="排队中",extraction_task_id="")
+ db.add(role);db.commit();db.refresh(role);role.extraction_task_id=role.id;db.commit();db.refresh(role)
+ enqueue_build_llm_worker(run_work_role_extraction,role.id)
+ return out(work_role(role),"角色卡已创建，正在后台提取")
+@app.post("/api/works/{work_id}/roles/extract/evidence-preview")
+async def work_role_extract_evidence_preview(work_id:str,body:WorkRoleEvidencePreviewRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ w=owned(db,work_id,current_user)
+ if w.work_type in {"original_story",ROLE_MATERIAL_LIBRARY_TYPE}:raise HTTPException(400,"当前作品没有可检索的小说原文")
+ name=body.name.strip();aliases=clean_work_role_aliases(name,body.aliases)
+ memory_chapter=db.query(models.SourceSegment).filter_by(work_id=w.id).order_by(models.SourceSegment.sequence.desc()).with_entities(models.SourceSegment.sequence).first()
+ if not memory_chapter:raise HTTPException(404,"当前作品没有可检索的章节资料")
+ grouped=await retrieve_work_role_extraction_evidence_by_field(db,w,memory_chapter[0],name,aliases)
+ items=[];seen=set()
+ for field,rows in grouped.items():
+  for row in rows:
+   key=(row.get("chapter"),row.get("chunk"),str(row.get("content") or "")[:160])
+   if key in seen:continue
+   seen.add(key);items.append({**row,"field":field})
+ items.sort(key=lambda row:(-float(row.get("score") or 0),int(row.get("chapter") or 0),int(row.get("chunk") or 0)))
+ return out({"name":name,"aliases":aliases,"memoryChapter":memory_chapter[0],"items":items[:5]},"已返回角色原文 Top 5 证据片段")
+@app.post("/api/works/{work_id}/roles/{role_id}/extract/retry")
+def work_role_extract_retry(work_id:str,role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id)
+ if role.source_kind!="source":raise HTTPException(400,"仅支持重试小说原文角色提取")
+ if role.extraction_status in {"queued","running"}:raise HTTPException(409,"该角色卡正在提取中，请稍候")
+ role.extraction_status,role.extraction_stage,role.extraction_error="queued","排队中","";role.extraction_task_id=role.id;db.commit();db.refresh(role)
+ enqueue_build_llm_worker(run_work_role_extraction,role.id)
+ return out(work_role(role),"已重新开始提取")
 @app.post("/api/works/{work_id}/roles/{role_id}/image")
 async def work_role_image(work_id:str,role_id:str,file:UploadFile=File(...),current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);raw=await file.read();suffix={"image/jpeg":".jpg","image/png":".png","image/webp":".webp","image/gif":".gif"}.get(file.content_type or "")
