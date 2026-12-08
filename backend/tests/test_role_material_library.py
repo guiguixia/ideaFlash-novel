@@ -6,7 +6,8 @@ os.environ["NOVEL_DATABASE_URL"] = "sqlite:////tmp/ideaFlash-story-test.db"
 
 from fastapi.testclient import TestClient
 
-from main import PROACTIVE_MINUTES, QWEN3_VL_BASE_URL, QWEN3_VL_MODEL, _proactive_schedule, app, recognition_times
+from main import PROACTIVE_MINUTES, QWEN3_VL_BASE_URL, QWEN3_VL_MODEL, _material_sticker, _proactive_schedule, app, recognition_times
+from wechat_channel import WeChatChannel
 from prompts.role_chat import dialogue_reference_lines, player_dialogue_reference_lines, render_role_proactive_decision_prompt
 from prompts.role_material import render_role_material_recognition_prompt
 
@@ -26,6 +27,71 @@ def test_role_material_library_is_singleton_and_not_a_normal_work():
     assert first.json()["data"]["work"]["id"] == second.json()["data"]["work"]["id"]
     works = client.get("/api/works").json()["list"]
     assert all(work["workType"] != "role_material_library" for work in works)
+
+
+def test_material_sticker_requires_supported_type_and_uses_current_moe_category():
+    sticker_type, sticker_url = _material_sticker("卖萌")
+    assert sticker_type == "卖萌"
+    assert sticker_url and sticker_url.startswith("/uploads/gojo-stickers/")
+    assert sticker_url.endswith((".png", ".gif"))
+    assert _material_sticker("未知类型") == (None, None)
+
+
+def test_wechat_channel_sends_gif_as_separate_image_message(tmp_path):
+    channel = WeChatChannel(tmp_path, AsyncMock())
+    bot = AsyncMock()
+    channel.runtime.bot = bot
+    gif = b"GIF89a-test"
+    gif_path = tmp_path / "gojo.gif"
+    gif_path.write_bytes(gif)
+
+    import asyncio
+    asyncio.run(channel.send_reply("user-1", {"text": "给你。", "imagePath": str(gif_path)}))
+    bot.send.assert_awaited_once_with("user-1", "给你。")
+    bot.send_media.assert_awaited_once_with("user-1", {"image": gif})
+
+
+def test_wechat_channel_sends_reply_parts_as_separate_messages(tmp_path):
+    channel = WeChatChannel(tmp_path, AsyncMock())
+    bot = AsyncMock()
+    channel.runtime.bot = bot
+
+    import asyncio
+    asyncio.run(channel.send_reply("user-1", {"texts": ["第一句", "第二句"]}))
+    assert [call.args for call in bot.send.await_args_list] == [("user-1", "第一句"), ("user-1", "第二句")]
+
+
+
+def test_gojo_preset_is_first_and_immutable():
+    client = TestClient(app)
+    library = client.get("/api/role-material-library").json()["data"]
+    assert library["roles"][0]["name"] == "五条悟"
+    role = library["roles"][0]
+    assert role["isPreset"] is True
+    role_path = f"/api/works/{library['work']['id']}/roles/{role['id']}"
+    payload = {"name": "改名", "aliases": [], "identity": "", "personality": "", "speech_style": "", "appearance": "", "background": "", "memory_chapter": 0, "dialogue_examples": []}
+    assert client.patch(role_path, json=payload).status_code == 403
+    assert client.delete(role_path).status_code == 403
+    assert client.patch(f"/api/role-material-roles/{role['id']}/sets", json={"set_ids": []}).status_code == 403
+
+
+def test_role_sticker_categories_support_multiple_uploads_and_single_delete():
+    client = TestClient(app)
+    role = client.get("/api/role-material-library").json()["data"]["roles"][0]
+    endpoint = f"/api/role-material-roles/{role['id']}/stickers"
+    first = client.post(endpoint, data={"category": "卖萌"}, files={"file": ("one.png", b"one", "image/png")})
+    second = client.post(endpoint, data={"category": "卖萌"}, files={"file": ("two.png", b"two", "image/png")})
+    assert first.status_code == second.status_code == 200
+    first_id = first.json()["data"]["id"]
+    second_id = second.json()["data"]["id"]
+    listed = client.get(endpoint).json()["data"]["categories"]
+    images = next(item["images"] for item in listed if item["id"] == "卖萌")
+    assert {item["id"] for item in images} >= {first_id, second_id}
+    deleted = client.delete(f"{endpoint}/{first_id}")
+    assert deleted.status_code == 200
+    remaining = client.get(endpoint).json()["data"]["categories"]
+    assert all(image["id"] != first_id for category in remaining for image in category["images"])
+    client.delete(f"{endpoint}/{second_id}")
 
 
 def test_time_markers_are_assigned_locally_to_following_messages():
@@ -129,17 +195,23 @@ def test_material_role_chat_skips_rag_and_returns_a_blocking_reply():
     client = TestClient(app)
     work = client.get("/api/role-material-library").json()["data"]["work"]
     material_set = client.post("/api/role-material-sets", json={"name": "试聊素材"}).json()["data"]
-    with patch("main.recognize_role_material_image", new=AsyncMock(return_value={"messages": [{"speaker": "素材角色", "side": "left", "type": "text", "text": "你好"}]})):
+    with patch("main.recognize_role_material_image", new=AsyncMock(return_value={"messages": [{"speaker": "五条悟", "side": "left", "type": "text", "text": "你好"}]})):
         material = client.post(f"/api/role-material-sets/{material_set['id']}/images", files={"file": ("chat.png", b"not-a-real-png", "image/png")}).json()["data"]
-    role = client.post("/api/role-material-roles", json={"name": "素材角色", "excerpt_ids": [material["excerpts"][0]["id"]]}).json()["data"]
+    role = client.post("/api/role-material-roles", json={"name": "五条悟", "excerpt_ids": [material["excerpts"][0]["id"]]}).json()["data"]
     assert client.post(f"/api/works/{work['id']}/roles/{role['id']}/chat", json={"user_setting": "陌生人"}).status_code == 200
 
     async def reply(*_args, **_kwargs):
-        return ["这是一条素材角色回复。"], "test-model"
+        return ["这是一条素材角色回复。"], "test-model", "卖萌"
 
     with patch("main.work_role_material_chat_reply", new=reply):
         response = client.post(f"/api/works/{work['id']}/roles/{role['id']}/chat/turn", json={"message": "你好"})
     assert response.status_code == 200
     assert "这是一条素材角色回复。" in response.text
+    history = client.get(f"/api/works/{work['id']}/roles/{role['id']}/chat").json()["data"]["history"]
+    assistant = history[-1]
+    assert assistant["sendSticker"] is True
+    assert assistant["stickerType"] == "卖萌"
+    assert assistant["stickerUrl"].startswith("/uploads/gojo-stickers/")
+    assert assistant["stickerUrl"].endswith((".png", ".gif"))
     assert client.delete(f"/api/works/{work['id']}/roles/{role['id']}").status_code == 200
     assert client.get(f"/api/works/{work['id']}/roles/{role['id']}/chat").status_code == 404

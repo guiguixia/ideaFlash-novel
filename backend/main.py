@@ -3,6 +3,7 @@ import asyncio,json,os,re,random,time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
+from urllib.parse import unquote
 from queue import Empty,Queue
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks,Depends,FastAPI,File,Form,HTTPException,Response,UploadFile
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session
 import httpx
 import models
 from emotions import FIXED_EMOTION_META,FIXED_EMOTION_SLOTS,configured_emotion_states,configured_mood_ids,valid_configured_mood
-from auth import CurrentUser,get_current_user
+from auth import LOCAL_USER_ID,CurrentUser,get_current_user
 from database import Base,SessionLocal,engine,get_db,reset_legacy_schema,run_schema_migrations
 from schemas import *
 from services import QWEN3_VL_BASE_URL,QWEN3_VL_MODEL,_json_completion,_narration_completion,build_experience_snapshot,build_role_material_embeddings,build_work_rag_index,compact_role_chat_memory,experience_role_cards,generate_role_image,generate_scene_image,narrate,narrate_stream,private_json_completion,recognize_role_material_image,retrieve_work_role_extraction_evidence_by_field,snapshot,split_source_document,work_rag_index_progress,work_role_chat_reply,work_role_chat_reply_stream,work_role_material_chat_reply
@@ -26,8 +27,15 @@ from prompts.role_extract import render_work_role_extraction_prompt
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 NOVEL_DATA_DIR=Path(os.getenv("NOVEL_DATA_DIR") or Path(__file__).resolve().parent / "data")
 ROLE_ASSET_DIR=NOVEL_DATA_DIR / "role-cards";ROLE_ASSET_DIR.mkdir(parents=True,exist_ok=True)
+ROLE_STICKER_DIR=NOVEL_DATA_DIR / "role-stickers";ROLE_STICKER_DIR.mkdir(parents=True,exist_ok=True)
 SCENE_ASSET_DIR=NOVEL_DATA_DIR / "scene-images";SCENE_ASSET_DIR.mkdir(parents=True,exist_ok=True)
 TRANSFER_DIR=NOVEL_DATA_DIR / "transfers";TRANSFER_DIR.mkdir(parents=True,exist_ok=True)
+GOJO_STICKER_ROOT=Path(__file__).resolve().parent.parent / "data" / "gojo-expressions"
+GOJO_STICKER_ROOT.mkdir(parents=True,exist_ok=True)
+# “卖萌”是模型可返回的内容类型，不限制具体图片格式；素材池可以同时包含
+# PNG/JPG/WebP 与 GIF，微信统一按独立图片消息发送。
+STICKER_TYPE_DIRS={"卖萌": ("单图贴纸", "动图")}
+STICKER_CATEGORIES={"卖萌":"撒娇、装可爱、求关注","开心":"高兴、满意、轻松","得意":"自信、炫耀、胜券在握","嘲讽":"调侃、戏弄、腹黑","疑惑":"不理解、困惑、发懵","无语":"嫌弃、沉默、懒得解释","震惊":"意外、惊讶、难以置信","生气":"不爽、警告、认真起来","低落":"失落、疲惫、难过","安慰":"关心、安慰、哄人","鼓励":"加油、支持、打气","问候":"早安、晚安、欢迎、回应日常问候","感谢":"谢谢、收到、认可","庆祝":"恭喜、完成、开心庆祝"}
 DEFAULT_COMMUNITY_QR_IMAGE_URL="https://ideaflash-releases.oss-cn-shanghai.aliyuncs.com/story/image/public/ideaFlash-%E5%89%A7%E6%9C%AC%E5%88%B7%E8%AE%A8%E8%AE%BA%E7%BE%A4.png"
 # 导入资料的副本构建会连续调用很多次模型；它与用户正在进行的体验必须隔离，
 # 否则多个构建任务会占满线程，使新开场或对话只能无期限排队。
@@ -87,7 +95,7 @@ def recover_interrupted_work_role_extractions():
   if rows:db.commit()
  finally:db.close()
 recover_interrupted_work_role_extractions()
-app=FastAPI(title="Story Experience API",version="1.0.0");app.add_middleware(TraceMiddleware);app.add_middleware(CORSMiddleware,allow_origins=["http://127.0.0.1:5179","http://localhost:5179","null"],allow_credentials=True,allow_methods=["*"],allow_headers=["*"]);app.mount("/uploads/role-cards",StaticFiles(directory=str(ROLE_ASSET_DIR)),name="role-card-assets");app.mount("/uploads/scene-images",StaticFiles(directory=str(SCENE_ASSET_DIR)),name="scene-image-assets");app.mount("/uploads/transfers",StaticFiles(directory=str(TRANSFER_DIR)),name="transfer-assets")
+app=FastAPI(title="Story Experience API",version="1.0.0");app.add_middleware(TraceMiddleware);app.add_middleware(CORSMiddleware,allow_origins=["http://127.0.0.1:5179","http://localhost:5179","null"],allow_credentials=True,allow_methods=["*"],allow_headers=["*"]);app.mount("/uploads/role-cards",StaticFiles(directory=str(ROLE_ASSET_DIR)),name="role-card-assets");app.mount("/uploads/role-stickers",StaticFiles(directory=str(ROLE_STICKER_DIR)),name="role-sticker-assets");app.mount("/uploads/scene-images",StaticFiles(directory=str(SCENE_ASSET_DIR)),name="scene-image-assets");app.mount("/uploads/transfers",StaticFiles(directory=str(TRANSFER_DIR)),name="transfer-assets");app.mount("/uploads/gojo-stickers",StaticFiles(directory=str(GOJO_STICKER_ROOT)),name="gojo-sticker-assets")
 def out(data=None,msg="ok"):return {"code":0,"data":data,"msg":msg,"traceId":trace_id()}
 def lst(data,msg="ok"):return {"code":0,"list":data,"msg":msg,"traceId":trace_id()}
 def wd(w,counts=None):
@@ -170,13 +178,87 @@ def role_card(row):
  if row.image_path:images["default"]=image_url(row.image_path)
  custom=[{"id":str(item["id"]),"name":str(item.get("name") or "自定义状态"),"description":str(item.get("description") or ""),"imageUrl":image_url(item["image_path"]) if item.get("image_path") else ""} for item in custom_emotions(row)]
  return {"id":row.id,"scriptId":row.script_id,"name":row.name,"identity":row.identity,"personality":row.personality,"appearance":row.appearance,"background":row.background,"currentState":row.current_state,"attributes":row.attributes or {},"sourceSegmentOrders":row.source_segment_orders or [],"dialogueExamples":row.dialogue_examples or [],"imageUrl":images.get("default",""),"emotionImages":images,"emotionDescriptions":emotion_descriptions(row),"customEmotions":custom,"availableEmotions":configured_emotion_states(row),"roleMode":"replacement"}
-def role_conversation(chat,full=False):
+def role_conversation(chat,full=False,db=None):
  d={"id":chat.id,"title":getattr(chat,"title","") or "唯一会话","userSetting":chat.user_setting or "","turn":chat.turn,"createdAt":chat.created_at.isoformat() if chat.created_at else None,"updatedAt":chat.updated_at.isoformat() if chat.updated_at else None}
- if full:d["history"]=normalize_role_chat_history(chat.history)
+ if full:
+  history=normalize_role_chat_history(chat.history)
+  if db:
+   for item in history:
+    if item.get("role")=="assistant" and item.get("sendSticker") and item.get("stickerType") and not item.get("stickerUrl"):
+     sticker_type,sticker_url=_material_sticker(item["stickerType"],db=db,role_id=chat.role_id)
+     item["stickerType"],item["stickerUrl"]=sticker_type,sticker_url
+  d["history"]=history
  return d
-def work_role(row):
+
+def _material_sticker(sticker_type,role_name=None,extension=None,db=None,role_id=None):
+ """按模型返回的类型选择素材表情；未知类型一律不发送。"""
+ requested_type=str(sticker_type or "").strip()
+ if db and role_id and requested_type:
+  rows=db.query(models.RoleStickerAsset).filter_by(role_id=role_id,category=requested_type,enabled=True).all()
+  if not rows:return None,None
+  selected=random.choice(rows)
+  return selected.category,f"/uploads/role-stickers/{selected.file_path}"
+ if role_name and role_name not in {"五条悟","五条 悟","Gojo Satoru","Satoru Gojo"}:return None,None
+ sticker_dirs=STICKER_TYPE_DIRS.get(str(sticker_type or "").strip())
+ if not sticker_dirs:return None,None
+ if isinstance(sticker_dirs,str):sticker_dirs=(sticker_dirs,)
+ files=[]
+ for sticker_dir_name in sticker_dirs:
+  sticker_dir=GOJO_STICKER_ROOT / sticker_dir_name
+  if sticker_dir.is_dir():
+   files.extend(path for path in sticker_dir.iterdir() if path.is_file() and path.suffix.lower() in ({str(extension).lower()} if extension else {".png",".jpg",".jpeg",".webp",".gif"}))
+ files=sorted(files)
+ if not files:return None,None
+ selected=random.choice(files)
+ return str(sticker_type).strip(),f"/uploads/gojo-stickers/{selected.relative_to(GOJO_STICKER_ROOT).as_posix()}"
+
+def _sticker_file_from_url(url):
+ """将内部贴纸 URL 安全映射回本地文件，供微信 SDK 上传。"""
+ value=str(url or "").split("?",1)[0]
+ for prefix,root in (("/uploads/gojo-stickers/",GOJO_STICKER_ROOT),("/uploads/role-stickers/",ROLE_STICKER_DIR)):
+  if not value.startswith(prefix):continue
+  candidate=(root / unquote(value[len(prefix):])).resolve()
+  try:candidate.relative_to(root.resolve())
+  except ValueError:return None
+  return candidate if candidate.is_file() else None
+ return None
+
+def _wechat_role_latest_payload(history,default_text=""):
+ """取最近角色文字，并兼容文字后单独追加的图片消息。"""
+ rows=list(history or []);latest_index=-1
+ for index in range(len(rows)-1,-1,-1):
+  if rows[index].get("role")=="assistant" and str(rows[index].get("content") or "").strip():
+   latest_index=index;break
+ latest=rows[latest_index] if latest_index>=0 else {}
+ sticker=next((row for row in reversed(rows[max(latest_index,0):]) if row.get("role")=="assistant" and row.get("sendSticker") and row.get("stickerUrl")),{})
+ sticker_file=_sticker_file_from_url(sticker.get("stickerUrl")) if sticker else None
+ return str(latest.get("content") or default_text),sticker_file,sticker.get("stickerType")
+
+def _wechat_role_reply_parts(history):
+ """取本轮用户消息之后的全部助手消息，保留模型 replies 的分句边界。"""
+ rows=list(history or [])
+ last_user_index=max((index for index,item in enumerate(rows) if item.get("role")=="user"),default=-1)
+ return [str(item.get("content") or "").strip() for item in rows[last_user_index+1:] if item.get("role")=="assistant" and str(item.get("content") or "").strip()]
+
+def _unpack_material_chat_reply(result):
+ """兼容旧的二元返回值，同时支持新的表情类型字段。"""
+ if not isinstance(result,(tuple,list)) or len(result)<2:raise RuntimeError("素材角色回复结果格式错误")
+ replies,model=result[0],result[1]
+ sticker_type=result[2] if len(result)>2 else None
+ return replies,model,sticker_type
+def role_sticker_categories(db,role):
+ rows=db.query(models.RoleStickerAsset).filter_by(role_id=role.id).order_by(models.RoleStickerAsset.category,models.RoleStickerAsset.sort_order,models.RoleStickerAsset.created_at).all()
+ custom=db.query(models.RoleStickerCategory).filter_by(role_id=role.id).order_by(models.RoleStickerCategory.created_at).all()
+ definitions={name:description for name,description in STICKER_CATEGORIES.items()}
+ definitions.update({item.name:item.description for item in custom})
+ grouped={name:[] for name in definitions}
+ for row in rows:
+  grouped.setdefault(row.category,[]).append({"id":row.id,"category":row.category,"originalName":row.original_name,"imageUrl":f"/uploads/role-stickers/{row.file_path}","mimeType":row.mime_type,"enabled":bool(row.enabled)})
+ return [{"id":name,"name":name,"description":description,"images":grouped.get(name,[]),"custom":name not in STICKER_CATEGORIES} for name,description in definitions.items()]
+
+def work_role(row,db=None):
  image_url=f"/uploads/role-cards/{row.image_path}?v={(ROLE_ASSET_DIR/row.image_path).stat().st_mtime_ns}" if row.image_path and (ROLE_ASSET_DIR/row.image_path).exists() else ""
- return {"id":row.id,"name":row.name,"aliases":row.aliases or [],"identity":row.identity,"personality":row.personality,"speechStyle":row.speech_style,"appearance":row.appearance,"background":row.background,"memoryChapter":row.memory_chapter,"imageUrl":image_url,"sourceKind":row.source_kind,"dialogueExamples":row.dialogue_examples or [],"materialDirty":row.material_dirty,"materialSetIds":row.material_set_ids or [],"materialMemory":row.material_memory or "","materialUpdateStatus":row.material_update_status or "idle","materialUpdateError":row.material_update_error or "","extractionStatus":row.extraction_status or "idle","extractionStage":row.extraction_stage or "","extractionError":row.extraction_error or "","updatedAt":row.updated_at.isoformat() if row.updated_at else None}
+ return {"id":row.id,"name":row.name,"aliases":row.aliases or [],"identity":row.identity,"personality":row.personality,"speechStyle":row.speech_style,"appearance":row.appearance,"background":row.background,"memoryChapter":row.memory_chapter,"imageUrl":image_url,"sourceKind":row.source_kind,"isPreset":bool(row.is_preset),"dialogueExamples":row.dialogue_examples or [],"materialDirty":row.material_dirty,"materialSetIds":row.material_set_ids or [],"materialMemory":row.material_memory or "","materialUpdateStatus":row.material_update_status or "idle","materialUpdateError":row.material_update_error or "","extractionStatus":row.extraction_status or "idle","extractionStage":row.extraction_stage or "","extractionError":row.extraction_error or "","stickerCategories":role_sticker_categories(db,row) if db else [],"updatedAt":row.updated_at.isoformat() if row.updated_at else None}
 def seed_role_cards(db,work_id,script):
  if db.query(models.ExperienceRoleCard).filter_by(script_id=script.id).count():return
  for source in experience_role_cards(script.snapshot or {}):
@@ -193,11 +275,59 @@ def owned(db,id,u):
  if not w:raise HTTPException(404,"作品不存在")
  return w
 ROLE_MATERIAL_LIBRARY_TYPE="role_material_library"
+GOJO_COLLECTED_DATA_PATH=Path(__file__).resolve().parent.parent / "experiments" / "gojo-collected-data.json"
+
+def _gojo_material_memory(data):
+ """将采集资料整理为素材角色长期记忆，不创建作品或分集资料。"""
+ lines=["固定能力："+"；".join(str(item) for item in data.get("abilities") or []),f"现状：{data.get('current_status') or ''}"]
+ if data.get("timeline"):
+  lines.append("时间线（仅用于角色已知背景，不代表封印后的亲历）：")
+  lines.extend(f"- {item.get('time','')}: {item.get('event','')}（{item.get('memory','')}）" for item in data["timeline"] if isinstance(item,dict))
+ if data.get("dialogue_samples"):
+  lines.append("经典台词参考（只用于语气和表达节奏，不机械复读）：")
+  lines.extend(f"- {item.get('line','')}（{item.get('use','')}）" for item in data["dialogue_samples"] if isinstance(item,dict))
+ if data.get("sources"):
+  lines.append("资料来源：")
+  lines.extend(f"- {item.get('title','')}: {item.get('url','')}" for item in data["sources"] if isinstance(item,dict))
+ return "\n".join(line for line in lines if line.strip())[:12000]
+
+def sync_legacy_gojo_stickers(db,role):
+ if role.name not in {"五条悟","五条 悟","Gojo Satoru","Satoru Gojo"}:return
+ changed=False
+ for category,directories in STICKER_TYPE_DIRS.items():
+  for directory in directories:
+   source_dir=GOJO_STICKER_ROOT/directory
+   if not source_dir.is_dir():continue
+   for source in sorted(source_dir.iterdir()):
+    if not source.is_file() or source.suffix.lower() not in {".png",".jpg",".jpeg",".webp",".gif"}:continue
+    if db.query(models.RoleStickerAsset).filter_by(role_id=role.id,category=category,original_name=source.name).first():continue
+    asset=models.RoleStickerAsset(role_id=role.id,category=category,original_name=source.name,mime_type={".jpg":"image/jpeg",".jpeg":"image/jpeg",".png":"image/png",".webp":"image/webp",".gif":"image/gif"}.get(source.suffix.lower(),"image/*"),sort_order=db.query(models.RoleStickerAsset).filter_by(role_id=role.id,category=category).count())
+    db.add(asset);db.flush();relative=Path(role.id)/f"legacy-{asset.id}{source.suffix.lower()}";target=ROLE_STICKER_DIR/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(source.read_bytes());asset.file_path=relative.as_posix();changed=True
+ if changed:db.commit()
+
+def ensure_gojo_material_role(db,work):
+ existing=db.query(models.WorkRole).filter_by(work_id=work.id,name="五条悟").first()
+ if existing:
+  if not existing.is_preset:
+   existing.is_preset=True;db.commit();db.refresh(existing)
+  sync_legacy_gojo_stickers(db,existing)
+  return existing
+ data={}
+ if GOJO_COLLECTED_DATA_PATH.is_file():
+  try:data=json.loads(GOJO_COLLECTED_DATA_PATH.read_text(encoding="utf-8"))
+  except (OSError,ValueError):data={}
+ role=models.WorkRole(work_id=work.id,name="五条悟",aliases=data.get("aliases") or ["五条 悟","Gojo Satoru","Satoru Gojo"],identity=str(data.get("identity") or "东京都立咒术高等专门学校教师、特级咒术师，出身五条家。"),personality="\n".join(f"- {item}" for item in data.get("personality") or []),speech_style="\n".join(f"- {item}" for item in data.get("speech_style") or []),background="\n".join(f"- {item}" for item in data.get("background") or []),memory_chapter=0,source_kind="material",is_preset=True,material_memory=_gojo_material_memory(data))
+ db.add(role);db.commit();db.refresh(role)
+ sync_legacy_gojo_stickers(db,role)
+ return role
+
 def role_material_library(db,user):
  work=db.query(models.Work).filter_by(platform_user_id=user.platform_user_id,work_type=ROLE_MATERIAL_LIBRARY_TYPE).first()
- if work:return work
- work=models.Work(platform_user_id=user.platform_user_id,title="角色素材库",work_type=ROLE_MATERIAL_LIBRARY_TYPE,summary="仅自己可见的聊天截图与人物素材",settings={"kind":"role_material_library"},status="ready")
- db.add(work);db.commit();db.refresh(work);return work
+ if not work:
+  work=models.Work(platform_user_id=user.platform_user_id,title="角色素材库",work_type=ROLE_MATERIAL_LIBRARY_TYPE,summary="仅自己可见的聊天截图与人物素材",settings={"kind":"role_material_library"},status="ready")
+  db.add(work);db.commit();db.refresh(work)
+ ensure_gojo_material_role(db,work)
+ return work
 def role_material_image_data(row):
  return {"id":row.id,"sequence":row.sequence,"originalName":row.original_name,"recognitionStatus":row.recognition_status,"recognitionError":row.recognition_error,"createdAt":row.created_at.isoformat() if row.created_at else None}
 def role_material_excerpt_data(row):
@@ -511,13 +641,13 @@ async def generate_work_role_chat_turn(chat_id:str,events:Queue):
   message=str(history[-2].get("content") or "").strip();chunks=[];model=""
   material_persisted=False
   if card.source_kind=="material":
-   replies,model=await work_role_material_chat_reply(db,work,card,history[:-1],message,chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "");reply="\n".join(replies);chunks.append(reply);await persist_material_role_reply(db,chat,history[:-1],replies,model);material_persisted=True;events.put(("chunk",reply))
+   replies,model,sticker_type=_unpack_material_chat_reply(await work_role_material_chat_reply(db,work,card,history[:-1],message,chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or ""));reply="\n".join(replies);chunks.append(reply);await persist_material_role_reply(db,chat,history[:-1],replies,model,sticker_type,card.name);material_persisted=True;events.put(("chunk",reply))
   else:
    async for chunk,item_model in work_role_chat_reply_stream(db,work,card,history[:-1],message,chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or ""):chunks.append(chunk);events.put(("chunk",chunk));model=item_model
   reply="".join(chunks).strip()
   if not reply:raise RuntimeError("大模型未返回可展示内容")
   if not material_persisted:chat.history=history[:-1]+[role_chat_message("assistant",reply,model=model)]
-  chat.turn+=1;await compact_role_chat_memory(db,chat,card);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat);events.put(("done",role_conversation(chat,True)))
+  chat.turn+=1;await compact_role_chat_memory(db,chat,card);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat);events.put(("done",role_conversation(chat,True,db)))
  except Exception as exc:
   db.rollback();chat=db.get(models.WorkRoleChatSession,chat_id)
   if chat:
@@ -526,13 +656,18 @@ async def generate_work_role_chat_turn(chat_id:str,events:Queue):
   events.put(("error",str(exc)))
  finally:db.close()
 
-async def persist_material_role_reply(db:Session,chat,base_history:list[dict],replies:list[str]|str,model:str):
+async def persist_material_role_reply(db:Session,chat,base_history:list[dict],replies:list[str]|str,model:str,sticker_type:str|None=None,role_name:str|None=None,sticker_url:str|None=None):
  """将 JSON 回复片段逐条写成助手消息，保持数据库状态可观察但不发送 token 流。"""
  parts=[str(item).strip() for item in replies if str(item).strip()] if isinstance(replies,list) else [replies.strip()]
  working=list(base_history)
  for index in range(len(parts)):
   if working and working[-1].get("role")=="assistant" and working[-1].get("status")=="generating":working[-1]={key:value for key,value in working[-1].items() if key!="status"}
   assistant=role_chat_message("assistant",parts[index],model=model)
+  if index==len(parts)-1:
+   resolved_type,resolved_url=(sticker_type,sticker_url) if sticker_url else _material_sticker(sticker_type,role_name,db=db,role_id=chat.role_id)
+   assistant["sendSticker"]=bool(resolved_url)
+   assistant["stickerType"]=resolved_type
+   assistant["stickerUrl"]=resolved_url
   if index<len(parts)-1:assistant["status"]="generating"
   working.append(assistant);chat.history=working;chat.updated_at=datetime.now(timezone.utc);db.commit()
   if index<len(parts)-1:await asyncio.sleep(.45)
@@ -583,8 +718,8 @@ async def wechat_proactive_loop():
 def wx_command(value:str):
  value=(value or "").strip()
  return value[1:-1].strip() if len(value)>1 and value.startswith("【") and value.endswith("】") else value
-def wx_footer(in_conversation=False):return ("\n\n\n\n" if in_conversation else "\n\n")+"回复【作品】、【剧情】或【角色】可随时切换。"
-def wx_home():return "欢迎来到剧本刷。\n回复【作品】浏览作品\n回复【剧情】开始剧情体验\n回复【角色】进入角色聊天"
+def wx_footer(in_conversation=False):return ""
+def wx_home():return "欢迎来到剧本刷。\n回复【剧情】查看剧情\n回复【角色】进入角色聊天"
 def wx_set_menu(conv,mode,items):conv.mode=mode;conv.menu_items=items
 def wx_story_reply(content:str,suggestions:list[str]|None=None):
  choices=[str(item).strip() for item in (suggestions or []) if str(item).strip()]
@@ -604,10 +739,29 @@ def wx_script_menu(db,conv,work):
  rows=db.query(models.ExperienceScript).filter_by(work_id=work.id,status="ready").all();items=[{"id":row.id,"title":row.title} for row in rows]
  if not items:return f"《{work.title}》暂时没有可体验的剧情副本。"
  wx_set_menu(conv,"script_picker",items);return f"《{work.title}》可体验剧情：\n"+"\n".join(f"{index}. {item['title']}" for index,item in enumerate(items,1))+"\n回复序号选择副本，再选择新建或续玩会话。"
+def wx_global_script_menu(db,conv):
+ rows=db.query(models.ExperienceScript,models.Work.title).join(models.Work,models.Work.id==models.ExperienceScript.work_id).filter(models.ExperienceScript.status=="ready",models.Work.work_type!=ROLE_MATERIAL_LIBRARY_TYPE).order_by(models.ExperienceScript.created_at.desc()).all()
+ items=[{"id":script.id,"title":script.title,"workId":script.work_id,"source":work_title} for script,work_title in rows]
+ if not items:return "当前还没有可体验的剧情副本，请先在桌面端创建剧情。"
+ wx_set_menu(conv,"script_picker",items);return "可进入的剧情：\n"+"\n".join(f"{index}. {item['title']}（{item['source']}）" for index,item in enumerate(items,1))+"\n回复序号选择剧情。"
 def wx_role_menu(db,conv,work):
- rows=db.query(models.WorkRole).filter_by(work_id=work.id).order_by(models.WorkRole.updated_at.desc()).all();chats={row.role_id for row in db.query(models.WorkRoleChatSession).join(models.WorkRole).filter(models.WorkRole.work_id==work.id).all()};items=[{"id":row.id,"title":row.name,"hasChat":row.id in chats} for row in rows]
- if not items:return f"《{work.title}》还没有角色卡，请先在桌面端新增角色。"
- wx_set_menu(conv,"role_picker",items);return f"《{work.title}》的角色：\n"+"\n".join(f"{index}. {item['title']}{'（已有会话）' if item['hasChat'] else ''}" for index,item in enumerate(items,1))+"\n回复序号选择角色。"
+ library=role_material_library(db,CurrentUser(platform_user_id=LOCAL_USER_ID))
+ items=[]
+ if work and work.id!=library.id:
+  plot_rows=[(row,work.title) for row in db.query(models.WorkRole).filter_by(work_id=work.id).order_by(models.WorkRole.updated_at.desc()).all()]
+ elif not work:
+  plot_rows=db.query(models.WorkRole,models.Work.title).join(models.Work,models.Work.id==models.WorkRole.work_id).filter(models.Work.platform_user_id==LOCAL_USER_ID,models.Work.work_type!=ROLE_MATERIAL_LIBRARY_TYPE).order_by(models.WorkRole.updated_at.desc()).all()
+ else:
+  plot_rows=[]
+ for row,source_title in plot_rows:
+  has_chat=db.query(models.WorkRoleChatSession).filter_by(role_id=row.id).first() is not None
+  items.append({"id":row.id,"title":row.name,"hasChat":has_chat,"workId":row.work_id,"source":"plot","sourceTitle":source_title})
+ material_rows=db.query(models.WorkRole).filter_by(work_id=library.id).order_by(models.WorkRole.is_preset.desc(),models.WorkRole.updated_at.desc()).all()
+ material_chats={row.role_id for row in db.query(models.WorkRoleChatSession).join(models.WorkRole).filter(models.WorkRole.work_id==library.id).all()}
+ items.extend({"id":row.id,"title":row.name,"hasChat":row.id in material_chats,"workId":library.id,"source":"material"} for row in material_rows)
+ if not items:
+  return f"{f'《{work.title}》' if work else '当前'}还没有角色卡，请先在桌面端新增角色。"
+ wx_set_menu(conv,"role_picker",items);heading=f"《{work.title}》的角色" if work and work.id!=library.id else "可进入的角色";return heading+"：\n"+"\n".join(f"{index}. {item['title']}（{'素材与角色' if item['source']=='material' else item['sourceTitle']}）" for index,item in enumerate(items,1))+"\n回复序号选择角色。"
 async def wx_story_turn(session_id,message):
  db=SessionLocal()
  try:
@@ -644,8 +798,8 @@ async def wx_role_turn(chat_id,message):
   event,data=events.get_nowait()
   if event=="done":done=data
   elif event=="error":raise RuntimeError(str(data))
- history=done.get("history") or [];latest=next((item for item in reversed(history) if item.get("role")=="assistant" and item.get("content")),None)
- return str((latest or {}).get("content") or "").strip(),done
+ history=done.get("history") or []
+ return _wechat_role_reply_parts(history),done
 async def wechat_reply(user_id,incoming,context_token=""):
  text=wx_command(incoming);db=SessionLocal()
  try:
@@ -658,12 +812,10 @@ async def wechat_reply(user_id,incoming,context_token=""):
   if text in {"首页","退出"}:conv.mode="home";conv.menu_items=[];conv.active_session_id="";db.commit();return wx_home()
   if text=="作品":conv.mode="home";conv.active_session_id="";result=wx_work_menu(db,conv);db.commit();return result+wx_footer()
   if text=="剧情":
-   conv.active_session_id="";work=db.get(models.Work,conv.active_work_id) if conv.active_work_id else None
-   result=wx_script_menu(db,conv,work) if work else wx_work_menu(db,conv,"work_for_story")
+   conv.active_session_id="";result=wx_global_script_menu(db,conv)
    db.commit();return result+wx_footer()
   if text in {"角色","私聊"}:
-   conv.active_session_id="";work=db.get(models.Work,conv.active_work_id) if conv.active_work_id else None
-   result=wx_role_menu(db,conv,work) if work else wx_work_menu(db,conv,"work_for_role")
+   conv.active_session_id="";result=wx_role_menu(db,conv,None)
    db.commit();return result+wx_footer()
   if conv.mode=="home":db.commit();return wx_home()
   # 只有实际进入剧情后才接收自由文本；菜单阶段仅接受序号。
@@ -680,11 +832,12 @@ async def wechat_reply(user_id,incoming,context_token=""):
    result=wx_script_menu(db,conv,work);db.commit();return result+wx_footer()
   if conv.mode=="role_picker":
    if not text.isdigit() or not 1<=int(text)<=len(conv.menu_items or []):db.commit();return "请回复角色前的序号。"
-   item=(conv.menu_items or [])[int(text)-1];role=db.query(models.WorkRole).filter_by(id=item["id"],work_id=conv.active_work_id).first()
+   item=(conv.menu_items or [])[int(text)-1];role_work_id=item.get("workId") or conv.active_work_id;role=db.query(models.WorkRole).filter_by(id=item["id"],work_id=role_work_id).first()
    if not role:conv.mode="home";db.commit();return "角色卡已不存在，请重新回复【角色】。"
+   conv.active_work_id=role_work_id
    chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first();conv.menu_items=[{"id":role.id,"title":role.name}]
    if chat:
-    conv.mode="role_chat";conv.active_session_id=chat.id;conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));db.commit();latest=next((row for row in reversed(chat.history or []) if row.get("role")=="assistant" and row.get("content")),None);return f"已进入与 {role.name} 的聊天。\n\n"+(str((latest or {}).get("content") or "现在可以直接发送消息。"))+wx_footer(True)
+    conv.mode="role_chat";conv.active_session_id=chat.id;conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));db.commit();latest_text,sticker_file,sticker_type=_wechat_role_latest_payload(chat.history,"现在可以直接发送消息。");return {"text":f"已进入与 {role.name} 的聊天。\n\n"+latest_text+wx_footer(True),"imagePath":str(sticker_file) if sticker_file else None,"stickerType":sticker_type}
    conv.mode="role_setting";conv.active_session_id="";db.commit();return f"将与 {role.name} 建立唯一会话。请回复你的聊天设定，例如“故人”“师徒”或“陌生人”；回复“跳过”则不设定。"+wx_footer()
   if conv.mode=="role_setting":
    role_id=str(((conv.menu_items or [{}])[0]).get("id") or "");role=db.query(models.WorkRole).filter_by(id=role_id,work_id=conv.active_work_id).first()
@@ -694,11 +847,16 @@ async def wechat_reply(user_id,incoming,context_token=""):
    conv.mode="role_chat";conv.active_session_id=chat.id;conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));db.commit();return f"已建立与 {role.name} 的聊天。现在可以直接发送消息。"+wx_footer(True)
   if conv.mode=="role_chat":
    if not conv.active_session_id:conv.mode="home";db.commit();return wx_home()
-   reply,_=await wx_role_turn(conv.active_session_id,text);conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));conv.last_outbound_at=datetime.now(timezone.utc);db.commit();return reply+wx_footer(True)
+   reply_parts,done=await wx_role_turn(conv.active_session_id,text);conv.proactive_next_at=_proactive_schedule(datetime.now(timezone.utc));conv.last_outbound_at=datetime.now(timezone.utc);db.commit()
+   _,sticker_file,sticker_type=_wechat_role_latest_payload(done.get("history") or [])
+   if not reply_parts:reply_parts=[""]
+   reply_parts[-1]=reply_parts[-1]+wx_footer(True)
+   return {"texts":reply_parts,"imagePath":str(sticker_file) if sticker_file else None,"stickerType":sticker_type}
   if conv.mode=="script_picker":
    if not text.isdigit() or not 1<=int(text)<=len(conv.menu_items or []):db.commit();return "请回复剧情前的序号。"
-   script=db.get(models.ExperienceScript,(conv.menu_items or [])[int(text)-1]["id"]);work=db.get(models.Work,conv.active_work_id)
+   item=(conv.menu_items or [])[int(text)-1];script=db.query(models.ExperienceScript).filter_by(id=item["id"],work_id=item.get("workId") or conv.active_work_id,status="ready").first();work=db.get(models.Work,item.get("workId") or conv.active_work_id)
    if not script or not work:conv.mode="home";db.commit();return "剧情已不存在，请重新选择。"
+   conv.active_work_id=work.id
    sessions=db.query(models.ExperienceSession).filter_by(script_id=script.id,status="active").order_by(models.ExperienceSession.updated_at.desc()).all()
    seen_titles=set();has_duplicate_title=False
    for session in sessions:
@@ -815,8 +973,8 @@ def works(current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(
  rows=db.query(models.Work).filter_by(platform_user_id=current_user.platform_user_id).filter(models.Work.work_type!=ROLE_MATERIAL_LIBRARY_TYPE).order_by(models.Work.updated_at.desc()).all();return lst([wd(x,{"segments":db.query(models.SourceSegment).filter_by(work_id=x.id).count(),"scripts":db.query(models.ExperienceScript).filter_by(work_id=x.id).count()}) for x in rows])
 @app.get("/api/role-material-library")
 def material_library_get(current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- work=role_material_library(db,current_user);sets=db.query(models.RoleMaterialSet).filter_by(work_id=work.id).order_by(models.RoleMaterialSet.updated_at.desc()).all();roles=db.query(models.WorkRole).filter_by(work_id=work.id).order_by(models.WorkRole.updated_at.desc()).all()
- return out({"work":wd(work),"sets":[role_material_set_data(db,row) for row in sets],"roles":[work_role(row) for row in roles]},"角色素材库")
+ work=role_material_library(db,current_user);sets=db.query(models.RoleMaterialSet).filter_by(work_id=work.id).order_by(models.RoleMaterialSet.updated_at.desc()).all();roles=db.query(models.WorkRole).filter_by(work_id=work.id).order_by(models.WorkRole.is_preset.desc(),models.WorkRole.updated_at.desc()).all()
+ return out({"work":wd(work),"sets":[role_material_set_data(db,row) for row in sets],"roles":[work_role(row,db) for row in roles]},"角色素材库")
 @app.post("/api/role-material-sets")
 def material_set_create(body:RoleMaterialSetRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);row=models.RoleMaterialSet(work_id=work.id,name=body.name.strip(),self_speaker_name=(body.self_speaker_name or "").strip());db.add(row);db.commit();db.refresh(row);return out(role_material_set_data(db,row,True),"素材集已创建")
@@ -897,22 +1055,75 @@ def material_excerpt_delete(excerpt_id:str,current_user:CurrentUser=Depends(get_
 def material_role_create(body:RoleMaterialRoleCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);excerpt_ids=list(dict.fromkeys(body.excerpt_ids));excerpts=db.query(models.RoleMaterialExcerpt).join(models.RoleMaterialSet).filter(models.RoleMaterialExcerpt.id.in_(excerpt_ids),models.RoleMaterialSet.work_id==work.id).all()
  if len(excerpts)!=len(excerpt_ids):raise HTTPException(400,"所选对话不属于当前素材库")
- name=body.name.strip();aliases=clean_work_role_aliases(name,body.aliases);role=models.WorkRole(work_id=work.id,name=name,aliases=aliases,memory_chapter=0,source_kind="material");db.add(role);db.flush()
+ name=body.name.strip()
+ if name in {"五条悟","五条 悟","Gojo Satoru","Satoru Gojo"}:raise HTTPException(409,"五条悟是预置角色，不可重复创建")
+ aliases=clean_work_role_aliases(name,body.aliases);role=models.WorkRole(work_id=work.id,name=name,aliases=aliases,memory_chapter=0,source_kind="material");db.add(role);db.flush()
  for excerpt in excerpts:db.add(models.RoleMaterialLink(role_id=role.id,excerpt_id=excerpt.id,usages=["persona","speech_style"],confirmed=True))
- db.commit();db.refresh(role);return out(work_role(role),"已用选中的对话创建角色卡")
+ db.commit();db.refresh(role);return out(work_role(role,db),"已用选中的对话创建角色卡")
+def role_sticker_asset_data(row):
+ return {"id":row.id,"category":row.category,"originalName":row.original_name,"imageUrl":f"/uploads/role-stickers/{row.file_path}","mimeType":row.mime_type,"enabled":bool(row.enabled)}
+
+@app.get("/api/role-material-roles/{role_id}/stickers")
+def material_role_stickers_get(role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id)
+ return out({"categories":role_sticker_categories(db,role)},"角色表情包")
+
+@app.post("/api/role-material-roles/{role_id}/stickers")
+async def material_role_sticker_upload(role_id:str,category:str=Form(...),file:UploadFile=File(...),current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);category=category.strip()
+ if category not in {item["name"] for item in role_sticker_categories(db,role)}:raise HTTPException(400,"不支持的表情包分类，请先创建分类")
+ suffix={"image/jpeg":".jpg","image/png":".png","image/webp":".webp","image/gif":".gif"}.get(file.content_type or "")
+ if not suffix:raise HTTPException(400,"仅支持 JPG、PNG、WebP 或 GIF 图片")
+ raw=await file.read()
+ if not raw or len(raw)>8*1024*1024:raise HTTPException(400,"图片不能为空且不得超过 8MB")
+ asset=models.RoleStickerAsset(role_id=role.id,category=category,original_name=file.filename or "表情包",mime_type=file.content_type or "",sort_order=db.query(models.RoleStickerAsset).filter_by(role_id=role.id,category=category).count())
+ db.add(asset);db.flush();relative=Path(role.id)/f"{asset.id}{suffix}";path=ROLE_STICKER_DIR/relative;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw);asset.file_path=relative.as_posix();db.commit();db.refresh(asset)
+ return out(role_sticker_asset_data(asset),"表情包已上传")
+
+@app.delete("/api/role-material-roles/{role_id}/stickers/{asset_id}")
+def material_role_sticker_delete(role_id:str,asset_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);asset=db.query(models.RoleStickerAsset).filter_by(id=asset_id,role_id=role.id).first()
+ if not asset:raise HTTPException(404,"表情包不存在")
+ path=(ROLE_STICKER_DIR/asset.file_path).resolve()
+ try:path.relative_to(ROLE_STICKER_DIR.resolve())
+ except ValueError:raise HTTPException(400,"表情包路径无效")
+ if path.is_file():path.unlink()
+ if asset.file_path.startswith(f"{role.id}/legacy-"):
+  for directory in STICKER_TYPE_DIRS.get(asset.category,()):
+   legacy_source=GOJO_STICKER_ROOT/directory/asset.original_name
+   if legacy_source.is_file():legacy_source.unlink()
+ db.delete(asset);db.commit();return out({"id":asset_id},"表情包已删除")
+
+@app.post("/api/role-material-roles/{role_id}/sticker-categories")
+def material_role_sticker_category_create(role_id:str,body:RoleStickerCategoryRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);name=body.name.strip()
+ if name in {item["name"] for item in role_sticker_categories(db,role)}:raise HTTPException(409,"该角色已有同名表情包分类")
+ row=models.RoleStickerCategory(role_id=role.id,name=name,description=body.description.strip());db.add(row);db.commit();db.refresh(row);return out({"id":row.id,"name":row.name,"description":row.description,"images":[],"custom":True},"表情包分类已创建")
+
+@app.delete("/api/role-material-roles/{role_id}/sticker-categories/{category_id}")
+def material_role_sticker_category_delete(role_id:str,category_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);category=db.query(models.RoleStickerCategory).filter_by(id=category_id,role_id=role.id).first()
+ if not category:raise HTTPException(404,"自定义表情包分类不存在")
+ assets=db.query(models.RoleStickerAsset).filter_by(role_id=role.id,category=category.name).all()
+ for asset in assets:
+  path=ROLE_STICKER_DIR/asset.file_path
+  if path.is_file():path.unlink()
+  db.delete(asset)
+ db.delete(category);db.commit();return out({"id":category_id},"表情包分类已删除")
+
 @app.post("/api/role-material-roles/{role_id}/links")
 def material_role_link_create(role_id:str,body:RoleMaterialLinkRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);excerpt=material_excerpt_for_library(db,work,body.excerpt_id);link=db.query(models.RoleMaterialLink).filter_by(role_id=role.id,excerpt_id=excerpt.id).first()
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);reject_preset_role_material_change(role);excerpt=material_excerpt_for_library(db,work,body.excerpt_id);link=db.query(models.RoleMaterialLink).filter_by(role_id=role.id,excerpt_id=excerpt.id).first()
  if not link:link=models.RoleMaterialLink(role_id=role.id,excerpt_id=excerpt.id);db.add(link)
  link.usages=list(dict.fromkeys(body.usages));link.confirmed=body.confirmed;link.note=body.note.strip();role.material_dirty=True;db.commit();db.refresh(link);return out({"id":link.id,"roleId":link.role_id,"excerptId":link.excerpt_id,"usages":link.usages,"confirmed":link.confirmed,"note":link.note},"素材已关联到角色")
 @app.delete("/api/role-material-roles/{role_id}/links/{excerpt_id}")
 def material_role_link_delete(role_id:str,excerpt_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);link=db.query(models.RoleMaterialLink).filter_by(role_id=role.id,excerpt_id=excerpt_id).first()
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);reject_preset_role_material_change(role);link=db.query(models.RoleMaterialLink).filter_by(role_id=role.id,excerpt_id=excerpt_id).first()
  if not link:raise HTTPException(404,"素材关联不存在")
  db.delete(link);role.material_dirty=True;db.commit();return out({},"素材关联已移除")
 @app.patch("/api/role-material-roles/{role_id}/sets")
 def material_role_sets_update(role_id:str,body:RoleMaterialSetAssociationRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);set_ids=list(dict.fromkeys(body.set_ids));count=db.query(models.RoleMaterialSet).filter(models.RoleMaterialSet.work_id==work.id,models.RoleMaterialSet.id.in_(set_ids)).count()
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);reject_preset_role_material_change(role);set_ids=list(dict.fromkeys(body.set_ids));count=db.query(models.RoleMaterialSet).filter(models.RoleMaterialSet.work_id==work.id,models.RoleMaterialSet.id.in_(set_ids)).count()
  if count!=len(set_ids):raise HTTPException(400,"包含不属于当前素材库的素材集")
  if role.material_update_status in {"queued","running"}:raise HTTPException(409,"角色正在更新，完成后再修改关联素材集")
  role.material_set_ids=set_ids;role.material_dirty=True;db.commit();db.refresh(role)
@@ -920,11 +1131,11 @@ def material_role_sets_update(role_id:str,body:RoleMaterialSetAssociationRequest
  return out({"roleId":role.id,"setIds":role.material_set_ids or []},"角色素材集关联已更新")
 @app.post("/api/role-material-roles/{role_id}/refresh")
 def material_role_refresh(role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id)
- if role.material_update_status in {"queued","running"}:return out(work_role(role),"角色正在更新")
+ work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);reject_preset_role_material_change(role)
+ if role.material_update_status in {"queued","running"}:return out(work_role(role,db),"角色正在更新")
  if not role.material_set_ids:raise HTTPException(400,"请先关联至少一个素材集")
  role.material_update_status,role.material_update_error="queued","";db.commit();db.refresh(role);enqueue_build_llm_worker(run_material_role_refresh,role.id)
- return out(work_role(role),"角色更新已开始")
+ return out(work_role(role,db),"角色更新已开始")
 @app.get("/api/role-material-roles/{role_id}/links")
 def material_role_links(role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=role_material_library(db,current_user);role=work_role_for_work(db,work,role_id);rows=db.query(models.RoleMaterialLink).filter_by(role_id=role.id).all();return out([{"id":row.id,"excerptId":row.excerpt_id,"usages":row.usages or [],"confirmed":row.confirmed,"note":row.note} for row in rows])
@@ -1023,12 +1234,19 @@ def work_role_for_work(db,work,role_id):
  if not role:raise HTTPException(404,"角色卡不存在")
  return role
 
+def reject_preset_role_change(role):
+ if role.is_preset:raise HTTPException(403,"预置角色不可修改")
+
+def reject_preset_role_material_change(role):
+ if role.is_preset:raise HTTPException(403,"预置角色不可添加或修改素材集")
+
 def chat_contact_data(db,role,source):
  owner=db.query(models.Work).filter_by(id=role.work_id).first()
  chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
+ wechat=db.query(models.WeChatConversation).order_by(models.WeChatConversation.created_at.asc()).first()
  history=normalize_role_chat_history(chat.history) if chat else []
  last=next((item for item in reversed(history) if str(item.get("content") or "").strip()),None)
- return {"id":f"{source}:{role.id}","roleId":role.id,"source":source,"name":role.name,"aliases":role.aliases or [],"identity":role.identity or "","background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","workTitle":owner.title if owner and source=="plot" else "角色素材库","ownerWorkId":owner.id if owner else "","imageUrl":work_role(role).get("imageUrl",""),"hasSession":bool(chat),"lastMessage":str(last.get("content") or "") if last else "","updatedAt":chat.updated_at.isoformat() if chat and chat.updated_at else None}
+ return {"id":f"{source}:{role.id}","roleId":role.id,"source":source,"name":role.name,"aliases":role.aliases or [],"identity":role.identity or "","background":role.background or "","personality":role.personality or "","speechStyle":role.speech_style or "","workTitle":owner.title if owner and source=="plot" else "角色素材库","ownerWorkId":owner.id if owner else "","imageUrl":work_role(role).get("imageUrl",""),"hasSession":bool(chat),"wechatActive":bool(wechat and chat and wechat.mode=="role_chat" and wechat.active_session_id==chat.id),"lastMessage":str(last.get("content") or "") if last else "","updatedAt":chat.updated_at.isoformat() if chat and chat.updated_at else None}
 
 def chat_contact_for_work(db,work,contact_id,current_user):
  source,separator,role_id=contact_id.partition(":")
@@ -1062,20 +1280,20 @@ def work_chat_contacts(work_id:str,current_user:CurrentUser=Depends(get_current_
 def work_chat_contact_get(work_id:str,contact_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
- return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"角色唯一会话")
+ return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True,db)},"角色唯一会话")
 
 @app.post("/api/works/{work_id}/chat/contacts/{contact_id}")
 def work_chat_contact_create(work_id:str,contact_id:str,body:WorkRoleChatCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user)
  if db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first():raise HTTPException(409,"该角色已有唯一会话")
  chat=models.WorkRoleChatSession(role_id=role.id,user_setting=body.user_setting.strip());db.add(chat);db.commit();db.refresh(chat)
- return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"角色唯一会话已创建")
+ return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True,db)},"角色唯一会话已创建")
 
 @app.patch("/api/works/{work_id}/chat/contacts/{contact_id}")
 def work_chat_contact_update(work_id:str,contact_id:str,body:WorkRoleChatCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
- chat.user_setting=body.user_setting.strip();db.commit();db.refresh(chat);return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"聊天设定已保存")
+ chat.user_setting=body.user_setting.strip();db.commit();db.refresh(chat);return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True,db)},"聊天设定已保存")
 
 @app.delete("/api/works/{work_id}/chat/contacts/{contact_id}")
 def work_chat_contact_delete(work_id:str,contact_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
@@ -1088,7 +1306,7 @@ def work_chat_contact_reset(work_id:str,contact_id:str,current_user:CurrentUser=
  work=owned(db,work_id,current_user);role,_,source=chat_contact_for_work(db,work,contact_id,current_user);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
  chat.history=[];chat.turn=0;chat.memory_summary="";chat.summary_cursor=0;db.commit();db.refresh(chat)
- return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"唯一会话已重置")
+ return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True,db)},"唯一会话已重置")
 
 @app.post("/api/works/{work_id}/chat/contacts/{contact_id}/turn")
 async def work_chat_contact_turn(work_id:str,contact_id:str,body:RoleConversationTurnRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
@@ -1102,13 +1320,13 @@ async def work_chat_contact_turn(work_id:str,contact_id:str,body:RoleConversatio
  chat.history=history+[user_message,role_chat_message("assistant","",status="generating")];chat.updated_at=datetime.now(timezone.utc);db.commit()
  try:
   if source=="material":
-   replies,model=await work_role_material_chat_reply(db,owner,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
-   await persist_material_role_reply(db,chat,history+[user_message],replies,model)
+   replies,model,sticker_type=_unpack_material_chat_reply(await work_role_material_chat_reply(db,owner,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or ""))
+   await persist_material_role_reply(db,chat,history+[user_message],replies,model,sticker_type,role.name)
   else:
-   reply,model=await work_role_chat_reply(db,owner,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
-   chat.history=history+[user_message,role_chat_message("assistant",reply,model=model)]
+   reply,model,sticker_type=await work_role_chat_reply(db,owner,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
+   await persist_material_role_reply(db,chat,history+[user_message],reply,model,sticker_type,role.name)
   chat.turn+=1;await compact_role_chat_memory(db,chat,role);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat)
-  return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True)},"角色回复完成")
+  return out({"contact":chat_contact_data(db,role,source),"session":role_conversation(chat,True,db)},"角色回复完成")
  except Exception as exc:
   db.rollback();chat=db.get(models.WorkRoleChatSession,chat.id)
   if chat:
@@ -1130,20 +1348,22 @@ def clean_work_role_aliases(name,aliases):
  return values
 @app.get("/api/works/{work_id}/roles")
 def work_roles(work_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);chats={row.role_id:row for row in db.query(models.WorkRoleChatSession).join(models.WorkRole).filter(models.WorkRole.work_id==w.id).all()};return out([{**work_role(row),"hasChat":row.id in chats,"chatUpdatedAt":chats[row.id].updated_at.isoformat() if row.id in chats and chats[row.id].updated_at else None} for row in db.query(models.WorkRole).filter_by(work_id=w.id).order_by(models.WorkRole.updated_at.desc()).all()],"作品角色卡")
+ w=owned(db,work_id,current_user);chats={row.role_id:row for row in db.query(models.WorkRoleChatSession).join(models.WorkRole).filter(models.WorkRole.work_id==w.id).all()};return out([{**work_role(row,db),"hasChat":row.id in chats,"chatUpdatedAt":chats[row.id].updated_at.isoformat() if row.id in chats and chats[row.id].updated_at else None} for row in db.query(models.WorkRole).filter_by(work_id=w.id).order_by(models.WorkRole.updated_at.desc()).all()],"作品角色卡")
 @app.post("/api/works/{work_id}/roles")
 def work_role_create(work_id:str,body:WorkRoleUpsertRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip();source_kind="material" if w.work_type==ROLE_MATERIAL_LIBRARY_TYPE else "source";role=models.WorkRole(work_id=w.id,name=name,aliases=clean_work_role_aliases(name,body.aliases),identity=body.identity.strip(),personality=body.personality.strip(),speech_style=body.speech_style.strip(),appearance=body.appearance.strip(),background=body.background.strip(),memory_chapter=body.memory_chapter,source_kind=source_kind,dialogue_examples=[] if source_kind=="material" else body.dialogue_examples[:12]);db.add(role);db.commit();db.refresh(role);return out(work_role(role),"角色卡已创建")
+ w=owned(db,work_id,current_user);validate_work_role_memory(db,w,body.memory_chapter);name=body.name.strip()
+ if w.work_type==ROLE_MATERIAL_LIBRARY_TYPE and name in {"五条悟","五条 悟","Gojo Satoru","Satoru Gojo"}:raise HTTPException(409,"五条悟是预置角色，不可重复创建")
+ source_kind="material" if w.work_type==ROLE_MATERIAL_LIBRARY_TYPE else "source";role=models.WorkRole(work_id=w.id,name=name,aliases=clean_work_role_aliases(name,body.aliases),identity=body.identity.strip(),personality=body.personality.strip(),speech_style=body.speech_style.strip(),appearance=body.appearance.strip(),background=body.background.strip(),memory_chapter=body.memory_chapter,source_kind=source_kind,dialogue_examples=[] if source_kind=="material" else body.dialogue_examples[:12]);db.add(role);db.commit();db.refresh(role);return out(work_role(role,db),"角色卡已创建")
 @app.patch("/api/works/{work_id}/roles/{role_id}")
 def work_role_update(work_id:str,role_id:str,body:WorkRoleUpsertRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);validate_work_role_memory(db,w,body.memory_chapter);memory_changed=role.memory_chapter!=body.memory_chapter;name=body.name.strip();role.name,role.aliases,role.identity,role.personality,role.speech_style,role.appearance,role.background,role.memory_chapter,role.dialogue_examples,role.material_dirty=name,clean_work_role_aliases(name,body.aliases),body.identity.strip(),body.personality.strip(),body.speech_style.strip(),body.appearance.strip(),body.background.strip(),body.memory_chapter,[] if role.source_kind=="material" else body.dialogue_examples[:12],False
+ w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);reject_preset_role_change(role);validate_work_role_memory(db,w,body.memory_chapter);memory_changed=role.memory_chapter!=body.memory_chapter;name=body.name.strip();role.name,role.aliases,role.identity,role.personality,role.speech_style,role.appearance,role.background,role.memory_chapter,role.dialogue_examples,role.material_dirty=name,clean_work_role_aliases(name,body.aliases),body.identity.strip(),body.personality.strip(),body.speech_style.strip(),body.appearance.strip(),body.background.strip(),body.memory_chapter,[] if role.source_kind=="material" else body.dialogue_examples[:12],False
  if memory_changed:
   chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
   if chat:chat.history=[];chat.turn=0;chat.memory_summary="";chat.summary_cursor=0
- db.commit();db.refresh(role);return out(work_role(role),"记忆点已变更，唯一会话已重置" if memory_changed else "角色卡已保存")
+ db.commit();db.refresh(role);return out(work_role(role,db),"记忆点已变更，唯一会话已重置" if memory_changed else "角色卡已保存")
 @app.delete("/api/works/{work_id}/roles/{role_id}")
 def work_role_delete(work_id:str,role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id)
+ w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);reject_preset_role_change(role)
  if role.image_path:
   path=ROLE_ASSET_DIR/role.image_path
   if path.exists():path.unlink()
@@ -1158,7 +1378,7 @@ async def work_role_extract(work_id:str,body:WorkRoleExtractRequest,current_user
  role=models.WorkRole(work_id=w.id,name=name,aliases=aliases,memory_chapter=body.memory_chapter,source_kind="source",extraction_status="queued",extraction_stage="排队中",extraction_task_id="")
  db.add(role);db.commit();db.refresh(role);role.extraction_task_id=role.id;db.commit();db.refresh(role)
  enqueue_build_llm_worker(run_work_role_extraction,role.id)
- return out(work_role(role),"角色卡已创建，正在后台提取")
+ return out(work_role(role,db),"角色卡已创建，正在后台提取")
 @app.post("/api/works/{work_id}/roles/extract/evidence-preview")
 async def work_role_extract_evidence_preview(work_id:str,body:WorkRoleEvidencePreviewRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user)
@@ -1182,28 +1402,64 @@ def work_role_extract_retry(work_id:str,role_id:str,current_user:CurrentUser=Dep
  if role.extraction_status in {"queued","running"}:raise HTTPException(409,"该角色卡正在提取中，请稍候")
  role.extraction_status,role.extraction_stage,role.extraction_error="queued","排队中","";role.extraction_task_id=role.id;db.commit();db.refresh(role)
  enqueue_build_llm_worker(run_work_role_extraction,role.id)
- return out(work_role(role),"已重新开始提取")
+ return out(work_role(role,db),"已重新开始提取")
 @app.post("/api/works/{work_id}/roles/{role_id}/image")
 async def work_role_image(work_id:str,role_id:str,file:UploadFile=File(...),current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
- w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);raw=await file.read();suffix={"image/jpeg":".jpg","image/png":".png","image/webp":".webp","image/gif":".gif"}.get(file.content_type or "")
+ w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);reject_preset_role_change(role);raw=await file.read();suffix={"image/jpeg":".jpg","image/png":".png","image/webp":".webp","image/gif":".gif"}.get(file.content_type or "")
  if not suffix:raise HTTPException(400,"仅支持 JPG、PNG、WebP 或 GIF 图片")
  if not raw or len(raw)>5*1024*1024:raise HTTPException(400,"图片不能为空且不得超过 5MB")
- path=f"work-role-{role.id}{suffix}";(ROLE_ASSET_DIR/path).write_bytes(raw);role.image_path=path;db.commit();db.refresh(role);return out(work_role(role),"角色参考图已上传")
+ path=f"work-role-{role.id}{suffix}";(ROLE_ASSET_DIR/path).write_bytes(raw);role.image_path=path;db.commit();db.refresh(role);return out(work_role(role,db),"角色参考图已上传")
+
+@app.post("/api/works/{work_id}/roles/{role_id}/sticker-categories")
+def work_role_sticker_category_create(work_id:str,role_id:str,body:RoleStickerCategoryRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role=work_role_for_work(db,work,role_id);name=body.name.strip()
+ if name in {item["name"] for item in role_sticker_categories(db,role)}:raise HTTPException(409,"该角色已有同名表情包分类")
+ row=models.RoleStickerCategory(role_id=role.id,name=name,description=body.description.strip());db.add(row);db.commit();db.refresh(row);return out({"id":row.id,"name":row.name,"description":row.description,"images":[],"custom":True},"表情包分类已创建")
+
+@app.post("/api/works/{work_id}/roles/{role_id}/stickers")
+async def work_role_sticker_upload(work_id:str,role_id:str,category:str=Form(...),file:UploadFile=File(...),current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role=work_role_for_work(db,work,role_id);category=category.strip()
+ if category not in {item["name"] for item in role_sticker_categories(db,role)}:raise HTTPException(400,"不支持的表情包分类，请先创建分类")
+ suffix={"image/jpeg":".jpg","image/png":".png","image/webp":".webp","image/gif":".gif"}.get(file.content_type or "")
+ if not suffix:raise HTTPException(400,"仅支持 JPG、PNG、WebP 或 GIF 图片")
+ raw=await file.read()
+ if not raw or len(raw)>8*1024*1024:raise HTTPException(400,"图片不能为空且不得超过 8MB")
+ asset=models.RoleStickerAsset(role_id=role.id,category=category,original_name=file.filename or "表情包",mime_type=file.content_type or "",sort_order=db.query(models.RoleStickerAsset).filter_by(role_id=role.id,category=category).count())
+ db.add(asset);db.flush();relative=Path(role.id)/f"{asset.id}{suffix}";path=ROLE_STICKER_DIR/relative;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw);asset.file_path=relative.as_posix();db.commit();db.refresh(asset)
+ return out(role_sticker_asset_data(asset),"表情包已上传")
+
+@app.delete("/api/works/{work_id}/roles/{role_id}/stickers/{asset_id}")
+def work_role_sticker_delete(work_id:str,role_id:str,asset_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role=work_role_for_work(db,work,role_id);asset=db.query(models.RoleStickerAsset).filter_by(id=asset_id,role_id=role.id).first()
+ if not asset:raise HTTPException(404,"表情包不存在")
+ path=ROLE_STICKER_DIR/asset.file_path
+ if path.is_file():path.unlink()
+ db.delete(asset);db.commit();return out({"id":asset_id},"表情包已删除")
+
+@app.delete("/api/works/{work_id}/roles/{role_id}/sticker-categories/{category_id}")
+def work_role_sticker_category_delete(work_id:str,role_id:str,category_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
+ work=owned(db,work_id,current_user);role=work_role_for_work(db,work,role_id);category=db.query(models.RoleStickerCategory).filter_by(id=category_id,role_id=role.id).first()
+ if not category:raise HTTPException(404,"自定义表情包分类不存在")
+ for asset in db.query(models.RoleStickerAsset).filter_by(role_id=role.id,category=category.name).all():
+  path=ROLE_STICKER_DIR/asset.file_path
+  if path.is_file():path.unlink()
+  db.delete(asset)
+ db.delete(category);db.commit();return out({"id":category_id},"表情包分类已删除")
 @app.get("/api/works/{work_id}/roles/{role_id}/chat")
 def work_role_chat_get(work_id:str,role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
- return out(role_conversation(chat,True),"角色唯一会话")
+ return out(role_conversation(chat,True,db),"角色唯一会话")
 @app.post("/api/works/{work_id}/roles/{role_id}/chat")
 def work_role_chat_create(work_id:str,role_id:str,body:WorkRoleChatCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id)
  if db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first():raise HTTPException(409,"该角色已有唯一会话")
- chat=models.WorkRoleChatSession(role_id=role.id,user_setting=body.user_setting.strip());db.add(chat);db.commit();db.refresh(chat);return out(role_conversation(chat,True),"角色唯一会话已创建")
+ chat=models.WorkRoleChatSession(role_id=role.id,user_setting=body.user_setting.strip());db.add(chat);db.commit();db.refresh(chat);return out(role_conversation(chat,True,db),"角色唯一会话已创建")
 @app.patch("/api/works/{work_id}/roles/{role_id}/chat")
 def work_role_chat_update(work_id:str,role_id:str,body:WorkRoleChatCreateRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
- chat.user_setting=body.user_setting.strip();db.commit();db.refresh(chat);return out(role_conversation(chat,True),"聊天用户设定已保存")
+ chat.user_setting=body.user_setting.strip();db.commit();db.refresh(chat);return out(role_conversation(chat,True,db),"聊天用户设定已保存")
 @app.delete("/api/works/{work_id}/roles/{role_id}/chat")
 def work_role_chat_delete(work_id:str,role_id:str,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
@@ -1214,7 +1470,7 @@ def work_role_chat_reset(work_id:str,role_id:str,current_user:CurrentUser=Depend
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id);chat=db.query(models.WorkRoleChatSession).filter_by(role_id=role.id).first()
  if not chat:raise HTTPException(404,"该角色尚未建立会话")
  else:chat.history=[];chat.turn=0;chat.memory_summary="";chat.summary_cursor=0
- db.commit();db.refresh(chat);return out(role_conversation(chat,True),"唯一会话已重置")
+ db.commit();db.refresh(chat);return out(role_conversation(chat,True,db),"唯一会话已重置")
 @app.post("/api/works/{work_id}/roles/{role_id}/chat/turn")
 async def work_role_chat_turn(work_id:str,role_id:str,body:RoleConversationTurnRequest,current_user:CurrentUser=Depends(get_current_user),db:Session=Depends(get_db)):
  w=owned(db,work_id,current_user);role=work_role_for_work(db,w,role_id)
@@ -1227,13 +1483,13 @@ async def work_role_chat_turn(work_id:str,role_id:str,body:RoleConversationTurnR
  chat.history=history+[user_message,role_chat_message("assistant","",status="generating")];chat.updated_at=datetime.now(timezone.utc);db.commit()
  try:
   if role.source_kind=="material":
-   replies,model=await work_role_material_chat_reply(db,w,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
-   await persist_material_role_reply(db,chat,history+[user_message],replies,model)
+   replies,model,sticker_type=_unpack_material_chat_reply(await work_role_material_chat_reply(db,w,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or ""))
+   await persist_material_role_reply(db,chat,history+[user_message],replies,model,sticker_type,role.name)
   else:
-   reply,model=await work_role_chat_reply(db,w,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
-   chat.history=history+[user_message,role_chat_message("assistant",reply,model=model)]
+   reply,model,sticker_type=await work_role_chat_reply(db,w,role,history,body.message.strip(),chat.memory_summary or "",chat.summary_cursor or 0,chat.user_setting or "")
+   await persist_material_role_reply(db,chat,history+[user_message],reply,model,sticker_type,role.name)
   chat.turn+=1;await compact_role_chat_memory(db,chat,role);chat.updated_at=datetime.now(timezone.utc);db.commit();db.refresh(chat)
-  return out(role_conversation(chat,True),"角色回复完成")
+  return out(role_conversation(chat,True,db),"角色回复完成")
  except Exception as exc:
   db.rollback();chat=db.get(models.WorkRoleChatSession,chat.id)
   if chat:

@@ -38,7 +38,10 @@ type Role = {
   extractionStatus?: "idle" | "queued" | "running" | "completed" | "failed";
   extractionStage?: string;
   extractionError?: string;
+  stickerCategories: StickerCategory[];
 };
+type StickerAsset = { id: string; category: string; originalName: string; imageUrl: string; mimeType: string; enabled: boolean };
+type StickerCategory = { id: string; name: string; description: string; images: StickerAsset[] };
 type Segment = { sequence: number; title: string };
 type Page = { items: Segment[]; totalPages: number };
 type Chat = {
@@ -49,7 +52,7 @@ type Chat = {
   history: { role: "user" | "assistant"; content: string; status?: string }[];
 };
 type Evidence = { sequence: number; title: string };
-type Draft = Omit<Role, "id" | "imageUrl" | "hasChat" | "sourceKind">;
+type Draft = Omit<Role, "id" | "imageUrl" | "hasChat" | "sourceKind" | "stickerCategories">;
 
 const empty: Draft = {
   name: "",
@@ -111,6 +114,11 @@ export function WorkRoles({
   const [preview, setPreview] = useState<{ url: string; title: string } | null>(
     null,
   );
+  const [stickerRole, setStickerRole] = useState<Role | null>(null);
+  const [stickerCategory, setStickerCategory] = useState("卖萌");
+  const [newStickerCategory, setNewStickerCategory] = useState("");
+  const [newStickerDescription, setNewStickerDescription] = useState("");
+  const stickerUploadRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const chatHistoryRef = useRef<HTMLDivElement>(null);
   const selectedIdRef = useRef<string | null>(null);
@@ -426,6 +434,38 @@ export function WorkRoles({
     } catch (reason) {
       setError(failure(reason));
     }
+  };
+
+  const updateStickerRole = (updater: (role: Role) => Role) => {
+    setStickerRole((current) => current ? updater(current) : current);
+    setRoles((current) => current.map((item) => item.id === stickerRole?.id ? updater(item) : item));
+  };
+  const createStickerCategory = async () => {
+    if (!stickerRole || !newStickerCategory.trim()) return;
+    try {
+      const created = await kernelPost<StickerCategory>(`/api/works/${workId}/roles/${stickerRole.id}/sticker-categories`, { name: newStickerCategory.trim(), description: newStickerDescription.trim() });
+      updateStickerRole((role) => ({ ...role, stickerCategories: [...role.stickerCategories, created] }));
+      setStickerCategory(created.name); setNewStickerCategory(""); setNewStickerDescription("");
+    } catch (reason) { setError(failure(reason)); }
+  };
+  const uploadStickers = async (files: FileList | null) => {
+    if (!stickerRole || !files?.length) return;
+    try {
+      setBusy(true);
+      const uploaded: StickerAsset[] = [];
+      for (const file of Array.from(files)) {
+        const form = new FormData(); form.append("category", stickerCategory); form.append("file", file);
+        uploaded.push(await kernelUpload<StickerAsset>(`/api/works/${workId}/roles/${stickerRole.id}/stickers`, form));
+      }
+      updateStickerRole((role) => ({ ...role, stickerCategories: role.stickerCategories.map((item) => item.name === stickerCategory ? { ...item, images: [...item.images, ...uploaded] } : item) }));
+    } catch (reason) { setError(failure(reason)); } finally { setBusy(false); }
+  };
+  const deleteSticker = async (asset: StickerAsset) => {
+    if (!stickerRole || !window.confirm(`删除表情包「${asset.originalName || asset.category}」？`)) return;
+    try {
+      setBusy(true); await kernelDelete(`/api/works/${workId}/roles/${stickerRole.id}/stickers/${asset.id}`);
+      updateStickerRole((role) => ({ ...role, stickerCategories: role.stickerCategories.map((item) => ({ ...item, images: item.images.filter((image) => image.id !== asset.id) })) }));
+    } catch (reason) { setError(failure(reason)); } finally { setBusy(false); }
   };
 
   const openPet = () => {
@@ -757,9 +797,10 @@ export function WorkRoles({
                   </p>
                 </div>
                 {selected && !extracting && (
-                  <span className="text-xs text-muted-foreground">
-                    修改内容后会自动保存
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => { setStickerRole(selected); setStickerCategory(selected.stickerCategories?.[0]?.name || "卖萌"); }} className="inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs text-brand hover:bg-brand-soft"><ImagePlus className="size-3.5" />表情包</button>
+                    <span className="text-xs text-muted-foreground">修改内容后会自动保存</span>
+                  </div>
                 )}
               </header>
               {roleTab === "create" && evidence.length > 0 && (
@@ -1018,6 +1059,16 @@ export function WorkRoles({
           )}
           {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
         </main>
+        {stickerRole && (
+          <div className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4" onMouseDown={() => setStickerRole(null)}>
+            <section className="max-h-[88vh] w-full max-w-3xl overflow-auto rounded-[22px] border bg-workspace p-6 shadow-xl" onMouseDown={(event) => event.stopPropagation()}>
+              <div className="flex items-center justify-between gap-4"><div><h2 className="text-xl font-semibold">管理「{stickerRole.name}」表情包</h2><p className="mt-1 text-sm text-muted-foreground">分类没有图片时不会发送；每个分类支持多张图片。</p></div><button type="button" onClick={() => setStickerRole(null)} className="rounded-lg border px-3 py-1.5 text-sm">关闭</button></div>
+              <div className="mt-5 rounded-xl border bg-surface p-3"><p className="text-sm font-medium">创建自定义分类</p><div className="mt-2 flex flex-wrap gap-2"><input value={newStickerCategory} onChange={(event) => setNewStickerCategory(event.target.value)} placeholder="分类名" className="min-w-32 flex-1 rounded-lg border bg-workspace px-3 py-2 text-sm" /><input value={newStickerDescription} onChange={(event) => setNewStickerDescription(event.target.value)} placeholder="分类描述（可选）" className="min-w-48 flex-[2] rounded-lg border bg-workspace px-3 py-2 text-sm" /><button type="button" disabled={busy || !newStickerCategory.trim()} onClick={() => void createStickerCategory()} className="rounded-lg border px-3 py-2 text-sm text-brand disabled:opacity-50">创建分类</button></div></div>
+              <input ref={stickerUploadRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple className="hidden" onChange={(event) => { void uploadStickers(event.target.files); event.currentTarget.value = ""; }} />
+              <div className="mt-5 space-y-5">{stickerRole.stickerCategories.map((category) => <section key={category.id}><div className="flex items-center justify-between"><div><h3 className="font-medium">{category.name}</h3><p className="text-xs text-muted-foreground">{category.description || "自定义表情包分类"}</p></div><div className="flex items-center gap-2"><span className="text-xs text-muted-foreground">{category.images.length} 张{category.images.length === 0 ? "（不会发送）" : ""}</span><button type="button" title={`上传到${category.name}`} aria-label={`上传到${category.name}`} disabled={busy} onClick={() => { setStickerCategory(category.name); stickerUploadRef.current?.click(); }} className="rounded-md p-1.5 text-brand hover:bg-brand-soft disabled:opacity-50"><ImagePlus className="size-4" /></button></div></div><div className="mt-2 grid grid-cols-3 gap-3 sm:grid-cols-5">{category.images.map((asset) => <div key={asset.id} className="group relative rounded-lg border bg-surface p-2"><img src={kernelUrl(asset.imageUrl)} alt={asset.originalName || category.name} className="aspect-square w-full rounded object-contain" /><button type="button" title="删除表情包" onClick={() => void deleteSticker(asset)} className="absolute right-1 top-1 rounded-md bg-white/90 p-1 text-destructive opacity-0 shadow-sm transition-opacity group-hover:opacity-100"><Trash2 className="size-3.5" /></button></div>)}</div></section>)}</div>
+            </section>
+          </div>
+        )}
         {preview && (
           <div
             className="fixed inset-0 z-[60] grid place-items-center bg-foreground/70 p-6"

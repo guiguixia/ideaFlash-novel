@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - 由用户是否安装可选依赖决�
     SDK_AVAILABLE = False
 
 
-MessageHandler = Callable[[str, str, str], Awaitable[str]]
+MessageHandler = Callable[[str, str, str], Awaitable[Any]]
 
 
 def qr_data_url(content: str) -> str:
@@ -90,6 +90,39 @@ class WeChatChannel:
                 tokens[user_id] = context_token
         await bot.send(user_id, text)
 
+    async def send_image(self, user_id: str, image: bytes, context_token: str = "") -> None:
+        """通过已登录机器人主动发送单独的图片消息，保留 GIF 原始格式。"""
+        bot = self.runtime.bot
+        if bot is None:
+            raise RuntimeError("微信机器人尚未连接")
+        if context_token:
+            tokens = getattr(bot, "_context_tokens", None)
+            if isinstance(tokens, dict):
+                tokens[user_id] = context_token
+        await bot.send_media(user_id, {"image": image})
+
+    async def send_reply(self, user_id: str, payload: Any, context_token: str = "") -> None:
+        """发送文本和图片两条独立微信消息，兼容旧的纯文本返回值。"""
+        if isinstance(payload, str):
+            await self.send(user_id, payload, context_token)
+            return
+        if not isinstance(payload, dict):
+            return
+        texts = payload.get("texts")
+        if isinstance(texts, list):
+            for item in texts:
+                text = str(item or "").strip()
+                if text:
+                    await self.send(user_id, text, context_token)
+        else:
+            text = str(payload.get("text") or "").strip()
+            if text:
+                await self.send(user_id, text, context_token)
+        image_path = payload.get("imagePath")
+        if image_path:
+            path = Path(str(image_path))
+            await self.send_image(user_id, path.read_bytes(), context_token)
+
     async def connect(self, *, force_login: bool = False) -> dict[str, Any]:
         if not SDK_AVAILABLE:
             self.runtime.status = WeChatStatus(status="error", error="未安装 wechatbot-sdk，请执行 pip install -r backend/requirements.txt")
@@ -121,7 +154,7 @@ class WeChatChannel:
                     context_token = str(getattr(message, "_context_token", "") or "")
                     reply = await self.handler(user_id, content, context_token)
                     if reply:
-                        await bot.reply(message, reply)
+                        await self._reply_to_message(message, reply)
                 except Exception:
                     logger.exception("WECHAT_MESSAGE_HANDLE_FAILED user_id=%s", user_id)
                     await bot.reply(message, "处理消息时出现问题，请稍后重试。")
@@ -143,6 +176,32 @@ class WeChatChannel:
 
             self.runtime.task = asyncio.create_task(run(), name="novel-wechat-ilink")
         return self.state()
+
+    async def _reply_to_message(self, message: Any, payload: Any) -> None:
+        """处理入站消息的文本/图片双消息回复。"""
+        bot = self.runtime.bot
+        if bot is None:
+            return
+        if isinstance(payload, str):
+            await bot.reply(message, payload)
+            return
+        if not isinstance(payload, dict):
+            return
+        texts = payload.get("texts")
+        if isinstance(texts, list):
+            for item in texts:
+                text = str(item or "").strip()
+                if text:
+                    await bot.reply(message, text)
+        else:
+            text = str(payload.get("text") or "").strip()
+            if text:
+                await bot.reply(message, text)
+        image_path = payload.get("imagePath")
+        if image_path:
+            path = Path(str(image_path))
+            image = path.read_bytes()
+            await bot.reply_media(message, {"image": image})
 
     async def disconnect(self, *, forget_credentials: bool = True) -> None:
         runtime = self.runtime

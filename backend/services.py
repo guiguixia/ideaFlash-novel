@@ -3,7 +3,7 @@ import asyncio,base64,hashlib,io,json,mimetypes,re,zipfile
 import httpx
 from openai import AsyncOpenAI
 from sqlalchemy.orm import Session
-from models import ExperienceRoleCard,ExperienceScript,LLMConfig,RagSourceChunk,RoleMaterialExcerpt,RoleMaterialImage,RoleMaterialSet,SourceSegment,UserProfile,Work
+from models import ExperienceRoleCard,ExperienceScript,LLMConfig,RagSourceChunk,RoleMaterialExcerpt,RoleMaterialImage,RoleMaterialSet,RoleStickerAsset,RoleStickerCategory,SourceSegment,UserProfile,Work
 from prompts.experience import render_experience_mood_protocol,render_experience_scene_prompt,render_experience_snapshot_extraction_prompt
 from prompts.historical_question import render_historical_question_resolver_prompt
 from prompts.role_chat import render_role_card_chat_prompt,render_role_chat_memory_summary_prompt
@@ -699,7 +699,11 @@ def _role_chat_recent_text(history:list[dict], role_name:str, message:str, summa
  rows=list(history[max(summary_cursor,0):])
  if rows and rows[-1].get("role")=="user" and str(rows[-1].get("content") or "").strip()==str(message or "").strip():
   rows=rows[:-1]
- return "\n".join(f"{'用户' if row.get('role')=='user' else role_name}：{row.get('content','')}" for row in rows[-ROLE_CHAT_CONTEXT_TURNS*2:])
+ def render(row):
+  speaker="用户" if row.get("role")=="user" else role_name
+  sticker=f"\n[表情包:{str(row.get('stickerType') or '').strip()}]" if row.get("role")=="assistant" and row.get("sendSticker") and str(row.get("stickerType") or "").strip() else ""
+  return f"{speaker}：{row.get('content','')}{sticker}"
+ return "\n".join(render(row) for row in rows[-ROLE_CHAT_CONTEXT_TURNS*2:])
 
 async def work_role_chat_reply(db:Session,work:Work,card,history:list[dict],message:str,memory_summary:str="",summary_cursor:int=0,user_setting:str=""):
  """小说角色的同步完整回复；提示词和 RAG 逻辑与旧流式实现保持一致。"""
@@ -713,7 +717,27 @@ async def work_role_chat_reply(db:Session,work:Work,card,history:list[dict],mess
  knowledge=await retrieve_work_role_knowledge(db,work,card.memory_chapter,rag_query,card.name)
  logger.info("ROLE_CHAT_RAG_RESPONSE_BEGIN\nwork_id: %s\nrole: %s\nhits:\n%s\nROLE_CHAT_RAG_RESPONSE_END",work.id,card.name,json.dumps(knowledge,ensure_ascii=False,indent=2))
  prompt=render_role_card_chat_prompt(role_name=card.name,profile_json=json.dumps(profile,ensure_ascii=False),player_profile_json=json.dumps(player_profile,ensure_ascii=False),world_json=json.dumps(work.settings or {},ensure_ascii=False)[:6000],recent_messages=recent,memory_summary=memory_summary,message=message,mood_states_json="[]",dialogue_examples_json=json.dumps(card.dialogue_examples or [],ensure_ascii=False),player_dialogue_examples_json="[]",retrieved_knowledge_lines=_retrieved_knowledge_lines(knowledge))
- return await _narration_completion(config,prompt,.75,"work_role_chat")
+ categories=db.query(RoleStickerAsset.category).filter_by(role_id=card.id,enabled=True).distinct().all()
+ category_names=[str(row[0]) for row in categories]
+ category_descriptions={row.name:row.description for row in db.query(RoleStickerCategory).filter_by(role_id=card.id).all()}
+ prompt += """
+
+## 输出格式
+
+请严格只输出 JSON 对象，不要输出 Markdown、解释或代码围栏：
+{"replies":["回复片段 1"],"sendSticker":false,"stickerType":null}
+
+`sendSticker` 默认必须为 false。只有本轮情绪或语义确实需要时才设为 true；表情包不是每轮必发。`stickerType` 只能从“当前角色可用的表情包分类”中选择。历史中的 `[表情包:分类名]` 表示上一轮已经发送过，不是本轮必须重复发送。"""
+ category_text="、".join(f"{name}（{category_descriptions.get(name,'')}）" if category_descriptions.get(name) else name for name in category_names)
+ prompt += "\n当前角色可用的表情包分类：" + (category_text or "无") + "。分类括号内是该分类的使用说明。"
+ data=await _json_completion(db,prompt,.75,"work_role_chat")
+ replies=data.get("replies") if isinstance(data,dict) else None
+ replies=[str(item).strip() for item in replies if str(item).strip()] if isinstance(replies,list) else []
+ if not replies:raise RuntimeError("角色回复 JSON 的 replies 不能为空")
+ send_sticker=data.get("sendSticker",False) is True or str(data.get("sendSticker","")).strip().lower() in {"true","1","yes","是"}
+ sticker_type=str(data.get("stickerType") or "").strip() if send_sticker else None
+ if sticker_type not in category_names:sticker_type=None
+ return "\n".join(replies),config.model,sticker_type
 
 async def work_role_chat_reply_stream(db:Session,work:Work,card,history:list[dict],message:str,memory_summary:str="",summary_cursor:int=0,user_setting:str=""):
  config=db.get(LLMConfig,1);_require_narration_config(config)
@@ -749,14 +773,31 @@ async def work_role_material_chat_reply(db:Session,work:Work,card,history:list[d
 ## 输出格式
 
 请严格只输出 JSON 对象，不要输出 Markdown、解释或代码围栏：
-{"replies":["回复片段 1","回复片段 2"]}
+{"replies":["回复片段 1","回复片段 2"],"sendSticker":false,"stickerType":null}
 
-回复数量必须按本轮消息实际需要决定，输出 1—3 条。简单问候、确认或道谢可以只回复一条；只有第二条确实表达了新的意思，而且角色在这个时候会自然地单独发出来，才拆成两条。不要为了凑句数拆分，也不要把一条完整意思机械拆开。优先回应本轮消息，直接回答已经足够时就停；只有缺失的信息会影响回答且角色确实想知道时才追问。每条都是完整的一句话或短句，不要在片段前添加序号或说话人名称；不要使用客服式冷漠套话，也不要固定先安慰再追问。"""
+回复数量必须按本轮消息实际需要决定，输出 1—3 条。简单问候、确认或道谢可以只回复一条；只有第二条确实表达了新的意思，而且角色在这个时候会自然地单独发出来，才拆成两条。不要为了凑句数拆分，也不要把一条完整意思机械拆开。优先回应本轮消息，直接回答已经足够时就停；只有缺失的信息会影响回答且角色确实想知道时才追问。每条都是完整的一句话或短句，不要在片段前添加序号或说话人名称；不要使用客服式冷漠套话，也不要固定先安慰再追问。
+中文聊天的句末标点要自然变化，不要让每个片段都机械地以句号、叹号或问号结尾；轻松短句、口语化表达或没说完时可以省略句末标点，也可以用空格或换行体现停顿，但不要为了省略而每条都去掉标点。
+ sendSticker 表示是否发送表情包。普通问候和普通回答通常为 false，不要每轮都发送。sendSticker 为 true 时 stickerType 必须从系统提供的分类中选择；系统会从该分类的多张图片中随机选择一张。sendSticker 为 false 时 stickerType 必须为 null。"""
+ sticker_categories=[row[0] for row in db.query(RoleStickerAsset.category).filter_by(role_id=card.id,enabled=True).distinct().all()]
+ sticker_descriptions={row.name:row.description for row in db.query(RoleStickerCategory).filter_by(role_id=card.id).all()}
+ sticker_text="、".join(f"{name}（{sticker_descriptions.get(name,'')}）" if sticker_descriptions.get(name) else name for name in sticker_categories)
+ prompt += "\n当前角色可用的表情包分类：" + (sticker_text or "无") + "。分类括号内是该分类的使用说明。"
  data=await private_json_completion(db,prompt,.75,"role_material_chat")
  replies=data.get("replies") if isinstance(data,dict) else None
  replies=[str(item).strip() for item in replies if str(item).strip()] if isinstance(replies,list) else []
  if not 1<=len(replies)<=3:raise RuntimeError("角色回复 JSON 的 replies 必须包含 1—3 条内容")
- return replies,config.model
+ send_sticker=data.get("sendSticker",data.get("send_sticker",False)) if isinstance(data,dict) else False
+ send_sticker=send_sticker is True or str(send_sticker).strip().lower() in {"true","1","yes","是"}
+ sticker_type=str(data.get("stickerType",data.get("sticker_type") or "")).strip() if isinstance(data,dict) else ""
+ if send_sticker:
+  # 分类由当前角色实际上传的素材决定；不能再把“卖萌”写死，
+  # 否则模型返回“得意”等已上传分类时会被错误丢弃。
+  if not sticker_type:
+   sticker_type="卖萌" if "卖萌" in sticker_categories else None
+  elif sticker_type not in sticker_categories:
+   sticker_type=None
+ if not send_sticker:sticker_type=None
+ return replies,config.model,sticker_type
 
 def _select_dialogue_examples(examples:list,limit:int=5):
  """优先覆盖不同来源片段，避免同一场景的对白占满 Prompt。"""

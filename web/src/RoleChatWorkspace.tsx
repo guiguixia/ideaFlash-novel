@@ -32,6 +32,7 @@ type Contact = {
   ownerWorkId?: string;
   imageUrl: string;
   hasSession: boolean;
+  wechatActive?: boolean;
   lastMessage: string;
   updatedAt?: string | null;
 };
@@ -42,6 +43,9 @@ type Session = {
     role: "user" | "assistant";
     content: string;
     status?: string;
+    sendSticker?: boolean;
+    stickerType?: string | null;
+    stickerUrl?: string | null;
     createdAt?: string;
   }>;
   updatedAt?: string;
@@ -94,9 +98,11 @@ function shouldShowChatTime(
 export function RoleChatWorkspace({
   workId,
   onBack,
+  initialContactId,
 }: {
   workId: string;
   onBack: () => void;
+  initialContactId?: string;
 }) {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -113,6 +119,7 @@ export function RoleChatWorkspace({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const avatarInputRef = useRef<HTMLInputElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const loadContacts = async (preferred = "") => {
     const rows = await kernelGet<Contact[]>(
@@ -129,10 +136,31 @@ export function RoleChatWorkspace({
     return rows.find((item) => item.id === next) || null;
   };
   useEffect(() => {
-    void loadContacts().catch((reason) =>
+    setSession(null);
+    void loadContacts(initialContactId || "").catch((reason) =>
       setError(reason instanceof Error ? reason.message : "联系人加载失败"),
     );
-  }, [workId]);
+  }, [workId, initialContactId]);
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void loadContacts(selectedId).catch((reason) =>
+        setError(reason instanceof Error ? reason.message : "联系人加载失败"),
+      );
+      if (selectedId) {
+        void kernelGet<ContactResponse>(
+          `/api/works/${workId}/chat/contacts/${encodeURIComponent(selectedId)}`,
+        ).then((result) => {
+          setSession(result.session);
+          setUserSetting(result.session.userSetting || "");
+        }).catch(() => { /* 会话可能刚被删除或尚未创建 */ });
+      }
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [workId, selectedId]);
+  const lastMessage = session?.history[session.history.length - 1];
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [session?.history.length, lastMessage?.content, lastMessage?.stickerUrl]);
   const selected = contacts.find((item) => item.id === selectedId) || null;
   const visibleContacts = useMemo(
     () =>
@@ -400,6 +428,11 @@ export function RoleChatWorkspace({
       {session?.userSetting && (
         <div className="pointer-events-none fixed right-5 top-16 z-10 rounded-full bg-brand-soft px-3 py-1.5 text-xs text-brand shadow-sm">
           关系：{session.userSetting}
+        </div>
+      )}
+      {selected?.wechatActive && (
+        <div className="pointer-events-none fixed right-5 top-[6.5rem] z-10 rounded-full bg-[#e8f7ee] px-3 py-1.5 text-xs text-[#16834b] shadow-sm">
+          微信对话中
         </div>
       )}
       <section className="relative flex min-w-0 flex-col overflow-hidden bg-[#f0f2f5]">
@@ -706,11 +739,23 @@ export function RoleChatWorkspace({
                         {selected?.name.slice(0, 1)}
                       </span>
                     )}
-                    <div
-                      className={`max-w-[75%] whitespace-pre-wrap rounded-xl px-3.5 py-2.5 text-sm leading-6 shadow-sm ${item.role === "user" ? "rounded-br-sm bg-[#95ec69] text-[#17300f]" : "rounded-bl-sm bg-white text-[#252525]"}`}
-                    >
-                      {item.content ||
-                        (item.status === "generating" ? "正在回复…" : "")}
+                    <div className="max-w-[75%] space-y-2">
+                      {item.content || item.status === "generating" ? (
+                        <div
+                          className={`whitespace-pre-wrap rounded-xl px-3.5 py-2.5 text-sm leading-6 shadow-sm ${item.role === "user" ? "rounded-br-sm bg-[#95ec69] text-[#17300f]" : "rounded-bl-sm bg-white text-[#252525]"}`}
+                        >
+                          {item.content || (item.status === "generating" ? "正在回复…" : "")}
+                        </div>
+                      ) : null}
+                      {item.role === "assistant" && item.sendSticker && item.stickerUrl ? (
+                        <div className="rounded-xl bg-white p-2 shadow-sm">
+                          <img
+                            src={kernelUrl(item.stickerUrl)}
+                            alt={item.stickerType ? `${item.stickerType}表情` : "角色表情"}
+                            className="max-h-44 max-w-44 rounded-lg object-contain"
+                          />
+                        </div>
+                      ) : null}
                     </div>
                     {item.role === "user" && (
                       <span className="grid size-8 shrink-0 place-items-center rounded-md bg-[#d7e8c5] text-xs text-[#4b6940]">
@@ -720,6 +765,7 @@ export function RoleChatWorkspace({
                   </div>
                 </div>
               ))}
+              <div ref={messagesEndRef} aria-hidden="true" />
             </div>
                 <div className="border-t bg-[#f7f7f7] p-4">
                   <form

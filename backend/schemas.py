@@ -25,3 +25,4 @@ class RoleMaterialLinkRequest(BaseModel):excerpt_id:str=Field(min_length=1,max_l
 class RoleMaterialRoleCreateRequest(BaseModel):name:str=Field(min_length=1,max_length=80);aliases:list[str]=Field(default_factory=list,max_length=20);excerpt_ids:list[str]=Field(default_factory=list,max_length=100)
 class RoleMaterialSetAssociationRequest(BaseModel):set_ids:list[str]=Field(default_factory=list,max_length=100)
 class RoleMaterialDraftRequest(BaseModel):name:str=Field(min_length=1,max_length=80);aliases:list[str]=Field(default_factory=list,max_length=20)
+class RoleStickerCategoryRequest(BaseModel):name:str=Field(min_length=1,max_length=40);description:str=Field(default="",max_length=160)

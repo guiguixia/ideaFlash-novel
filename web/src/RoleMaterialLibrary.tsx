@@ -20,6 +20,7 @@ import {
   kernelPatch,
   kernelPost,
   kernelUpload,
+  kernelUrl,
 } from "./lib/kernel-api";
 import { RoleChatWorkspace } from "./RoleChatWorkspace";
 
@@ -44,9 +45,12 @@ type MaterialSet = {
   images: ImageItem[];
   excerpts?: Excerpt[];
 };
+type StickerAsset = { id: string; category: string; originalName: string; imageUrl: string; mimeType: string; enabled: boolean };
+type StickerCategory = { id: string; name: string; description: string; images: StickerAsset[] };
 type Role = {
   id: string;
   name: string;
+  isPreset: boolean;
   aliases: string[];
   personality: string;
   speechStyle: string;
@@ -58,6 +62,7 @@ type Role = {
   materialMemory: string;
   materialUpdateStatus: "idle" | "queued" | "running" | "failed";
   materialUpdateError: string;
+  stickerCategories: StickerCategory[];
 };
 type LibraryData = { work: { id: string }; sets: MaterialSet[]; roles: Role[] };
 type MaterialChat = { id: string; userSetting: string; history: Array<{ role: "user" | "assistant"; content: string; status?: string }>; updatedAt?: string };
@@ -137,6 +142,11 @@ export function RoleMaterialLibrary() {
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [recognizing, setRecognizing] = useState(false);
+  const [stickerRole, setStickerRole] = useState<Role | null>(null),
+    [stickerCategory, setStickerCategory] = useState("卖萌"),
+    [newStickerCategory, setNewStickerCategory] = useState(""),
+    [newStickerDescription, setNewStickerDescription] = useState(""),
+    stickerUploadRef = useRef<HTMLInputElement>(null);
   const [selectedExcerptIds, setSelectedExcerptIds] = useState<string[]>([]);
   const load = async (preferred = "", preferredImage = "") => {
     const next = await kernelGet<LibraryData>("/api/role-material-library");
@@ -172,6 +182,15 @@ export function RoleMaterialLibrary() {
     const timer = window.setInterval(() => void load(selectedSet?.id || "").catch((reason) => setError(failure(reason))), 1200);
     return () => window.clearInterval(timer);
   }, [hasUpdatingRole, selectedSet?.id]);
+  useEffect(() => {
+    if (roleMode !== "chat" || !chatRole || !data?.work.id) return;
+    const timer = window.setInterval(() => {
+      void kernelGet<MaterialChat>(`/api/works/${data.work.id}/roles/${chatRole.id}/chat`)
+        .then((next) => setChat(next))
+        .catch(() => { /* 会话可能尚未创建或刚被重置 */ });
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [roleMode, chatRole?.id, data?.work.id]);
   const role = data?.roles.find((item) => item.id === selectedRole);
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -184,6 +203,36 @@ export function RoleMaterialLibrary() {
       setBusy(false);
     }
   };
+  const updateStickerRole = (updater: (role: Role) => Role) => {
+    setStickerRole((current) => current ? updater(current) : current);
+    setData((current) => current ? { ...current, roles: current.roles.map((item) => item.id === stickerRole?.id ? updater(item) : item) } : current);
+  };
+  const uploadRoleStickers = (files: FileList | null, categoryName = stickerCategory) => run(async () => {
+    if (!stickerRole || !files?.length) return;
+    const uploaded: StickerAsset[] = [];
+    for (const file of Array.from(files)) {
+      const form = new FormData();
+      form.append("category", categoryName);
+      form.append("file", file);
+      uploaded.push(await kernelUpload<StickerAsset>(`/api/role-material-roles/${stickerRole.id}/stickers`, form));
+    }
+    updateStickerRole((role) => {
+      const categories = role.stickerCategories.map((item) => item.name === categoryName ? { ...item, images: [...item.images, ...uploaded] } : item);
+      if (!categories.some((item) => item.name === categoryName)) categories.push({ id: categoryName, name: categoryName, description: "", images: uploaded });
+      return { ...role, stickerCategories: categories };
+    });
+  });
+  const createStickerCategory = () => run(async () => {
+    if (!stickerRole || !newStickerCategory.trim()) return;
+    const created = await kernelPost<StickerCategory>(`/api/role-material-roles/${stickerRole.id}/sticker-categories`, { name: newStickerCategory.trim(), description: newStickerDescription.trim() });
+    updateStickerRole((role) => ({ ...role, stickerCategories: [...role.stickerCategories, created] }));
+    setStickerCategory(created.name); setNewStickerCategory(""); setNewStickerDescription("");
+  });
+  const deleteRoleSticker = (asset: StickerAsset) => run(async () => {
+    if (!stickerRole || !window.confirm(`删除表情包「${asset.originalName || asset.category}」？`)) return;
+    await kernelDelete(`/api/role-material-roles/${stickerRole.id}/stickers/${asset.id}`);
+    updateStickerRole((role) => ({ ...role, stickerCategories: role.stickerCategories.map((item) => ({ ...item, images: item.images.filter((image) => image.id !== asset.id) })) }));
+  });
   const saveSelfSpeaker = (value: string) => run(async () => {
     if (!selectedSet) return;
     await kernelPatch<MaterialSet>(`/api/role-material-sets/${selectedSet.id}`, { name: selectedSet.name, self_speaker_name: value });
@@ -204,6 +253,11 @@ export function RoleMaterialLibrary() {
     if (!target) return;
     setRoleMode("chat");
     void openRoleChat(target);
+  };
+  const openRoleChatFromCard = (item: Role) => {
+    setSelectedRole(item.id);
+    setRoleMode("chat");
+    void openRoleChat(item);
   };
   const leaveChatMode = () => {
     setRoleMode("cards");
@@ -423,7 +477,19 @@ export function RoleMaterialLibrary() {
   );
   const compactChat = libraryTab === "roles" && roleMode === "chat";
   if (compactChat && data) {
-    return <RoleChatWorkspace workId={data.work.id} onBack={leaveChatMode} />;
+    return (
+      <RoleChatWorkspace
+        workId={data.work.id}
+        onBack={leaveChatMode}
+        initialContactId={
+          chatRole
+            ? `material:${chatRole.id}`
+            : selectedRole
+              ? `material:${selectedRole}`
+              : undefined
+        }
+      />
+    );
   }
   return (
     <main className={`min-h-screen bg-background ${compactChat ? "p-0" : "p-5 md:p-8"}`}>
@@ -480,6 +546,7 @@ export function RoleMaterialLibrary() {
         {createRoleDialog && <div className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4"><form onSubmit={(event) => { event.preventDefault(); void createRole(); }} className="w-full max-w-md rounded-[22px] border bg-workspace p-6 shadow-[var(--shadow-floating-strong)]"><h2 className="text-xl font-semibold">新建角色卡</h2><p className="mt-2 text-sm text-muted-foreground">创建后可在角色卡中关联已有素材集，再更新角色信息。</p><label className="mt-5 block text-sm">角色名称<input autoFocus value={newRole} onChange={(event) => setNewRole(event.target.value)} placeholder="例如：林晚" className="mt-1 w-full rounded-lg border bg-surface px-3 py-2" /></label><label className="mt-3 block text-sm">别名<input value={newRoleAliases} onChange={(event) => setNewRoleAliases(event.target.value)} placeholder="多个别名用逗号分隔" className="mt-1 w-full rounded-lg border bg-surface px-3 py-2" /></label><div className="mt-6 flex justify-end gap-2"><button type="button" onClick={() => setCreateRoleDialog(false)} className="rounded-lg border px-4 py-2 text-sm">取消</button><button disabled={busy || !newRole.trim()} className="rounded-lg bg-brand px-3 py-2 text-sm font-medium text-white disabled:opacity-50">{busy ? "创建中…" : "创建角色卡"}</button></div></form></div>}
         {editingRole && <div className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4"><section className="max-h-[88vh] w-full max-w-2xl overflow-auto rounded-[22px] border bg-workspace p-6 shadow-[var(--shadow-floating-strong)]"><div className="flex items-center justify-between gap-4"><div><h2 className="text-xl font-semibold">编辑角色</h2><p className="mt-1 text-sm text-muted-foreground">查看并修改当前已抽取的人物卡信息。</p></div><button type="button" onClick={() => setEditingRole(null)} className="rounded-lg border px-3 py-1.5 text-sm">取消</button></div><label className="mt-5 block text-sm">名称<input autoFocus value={editingRole.name} onChange={(event) => setEditingRole((current) => current ? { ...current, name: event.target.value } : current)} className="mt-1 w-full rounded-lg border bg-surface px-3 py-2" /></label><label className="mt-3 block text-sm">别名<input value={editingRole.aliases.join("、")} onChange={(event) => setEditingRole((current) => current ? { ...current, aliases: event.target.value.split(/[，,、]/).map((item) => item.trim()).filter(Boolean) } : current)} placeholder="用逗号分隔" className="mt-1 w-full rounded-lg border bg-surface px-3 py-2" /></label>{([['background','背景'],['personality','性格'],['speechStyle','表达风格']] as const).map(([key,label]) => <label key={key} className="mt-3 block text-sm">{label}<textarea value={editingRole[key] || ""} onChange={(event) => setEditingRole((current) => current ? { ...current, [key]: event.target.value } : current)} className="mt-1 w-full rounded-lg border bg-surface p-3 text-sm" rows={3} /></label>)}<label className="mt-3 block text-sm">长期记忆<textarea readOnly value={editingRole.materialMemory || ""} placeholder="更新角色后会在这里展示从素材中提炼的长期记忆。" className="mt-1 w-full rounded-lg border bg-surface p-3 text-sm text-muted-foreground" rows={3} /></label><div className="mt-6 flex justify-end"><button type="button" disabled={busy} onClick={() => void saveRoleEdit()} className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white disabled:opacity-50">保存修改</button></div></section></div>}
         {materialRole && <div className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4"><section className="w-full max-w-md rounded-[22px] border bg-workspace p-6 shadow-[var(--shadow-floating-strong)]"><h2 className="text-xl font-semibold">关联素材集</h2><p className="mt-2 text-sm text-muted-foreground">选择「{materialRole.name}」可使用的已有素材集。取消勾选只会解除关联，不会删除素材集。</p><div className="mt-5 max-h-72 space-y-2 overflow-auto">{data?.sets.map((item) => <label key={item.id} className="flex items-center gap-2 rounded-lg border bg-surface px-3 py-2 text-sm"><input type="checkbox" checked={materialSetIds.includes(item.id)} onChange={() => setMaterialSetIds((current) => current.includes(item.id) ? current.filter((id) => id !== item.id) : [...current, item.id])} /><span className="truncate">{item.name}</span></label>)}{!data?.sets.length && <p className="py-6 text-center text-sm text-muted-foreground">暂无素材集，请先在素材管理中创建。</p>}</div><div className="mt-6 flex justify-end gap-2"><button type="button" onClick={() => setMaterialRole(null)} className="rounded-lg border px-4 py-2 text-sm">取消</button><button type="button" disabled={busy} onClick={() => void saveMaterialSets()} className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white disabled:opacity-50">保存关联</button></div></section></div>}
+        {stickerRole && <div className="fixed inset-0 z-[70] grid place-items-center bg-black/40 p-4"><section className="max-h-[88vh] w-full max-w-3xl overflow-auto rounded-[22px] border bg-workspace p-6 shadow-[var(--shadow-floating-strong)]"><div className="flex items-center justify-between gap-4"><div><h2 className="text-xl font-semibold">管理「{stickerRole.name}」表情包</h2><p className="mt-1 text-sm text-muted-foreground">每个分类支持多张图片，聊天时会从对应分类随机选择。</p></div><button type="button" onClick={() => setStickerRole(null)} className="rounded-lg border px-3 py-1.5 text-sm">关闭</button></div><div className="mt-5 rounded-xl border bg-surface p-3"><p className="text-sm font-medium">创建自定义分类</p><div className="mt-2 flex flex-wrap gap-2"><input value={newStickerCategory} onChange={(event) => setNewStickerCategory(event.target.value)} placeholder="分类名" className="min-w-32 flex-1 rounded-lg border bg-workspace px-3 py-2 text-sm" /><input value={newStickerDescription} onChange={(event) => setNewStickerDescription(event.target.value)} placeholder="分类描述（可选）" className="min-w-48 flex-[2] rounded-lg border bg-workspace px-3 py-2 text-sm" /><button type="button" disabled={busy || !newStickerCategory.trim()} onClick={() => void createStickerCategory()} className="rounded-lg border border-brand-border px-3 py-2 text-sm text-brand disabled:opacity-50">创建分类</button></div></div><input ref={stickerUploadRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple className="hidden" onChange={(event) => { void uploadRoleStickers(event.target.files); event.currentTarget.value = ""; }} /><div className="mt-5 space-y-5">{stickerRole.stickerCategories.map((category) => <section key={category.id}><div className="flex items-center justify-between"><div><h3 className="font-medium">{category.name}</h3><p className="text-xs text-muted-foreground">{category.description || "自定义表情包分类"}</p></div><div className="flex items-center gap-2"><span className="text-xs text-muted-foreground">{category.images.length} 张{category.images.length === 0 ? "（不会发送）" : ""}</span><button type="button" title={`上传到${category.name}`} aria-label={`上传到${category.name}`} disabled={busy} onClick={() => { setStickerCategory(category.name); stickerUploadRef.current?.click(); }} className="rounded-md p-1.5 text-brand hover:bg-brand-soft disabled:opacity-50"><ImagePlus className="size-4" /></button></div></div><div className="mt-2 grid grid-cols-3 gap-3 sm:grid-cols-5">{category.images.map((asset) => <div key={asset.id} className="group relative rounded-lg border bg-surface p-2"><img src={kernelUrl(asset.imageUrl)} alt={asset.originalName || category.name} className="aspect-square w-full rounded object-contain" /><button type="button" title="删除表情包" aria-label={`删除${asset.originalName || category.name}`} onClick={() => void deleteRoleSticker(asset)} className="absolute right-1 top-1 rounded-md bg-white/90 p-1 text-destructive opacity-0 shadow-sm transition-opacity group-hover:opacity-100"><Trash2 className="size-3.5" /></button></div>)}</div></section>)}{!stickerRole.stickerCategories.length && <p className="py-12 text-center text-sm text-muted-foreground">还没有表情包，请先创建分类。</p>}</div></section></div>}
         {libraryTab === "materials" && !data?.sets.length ? (
           <section className="mt-4 rounded-2xl border border-dashed bg-workspace px-6 py-16 text-center">
             <ImagePlus className="mx-auto size-8 text-brand" />
@@ -676,7 +743,7 @@ export function RoleMaterialLibrary() {
               </section>
             </div> : <section className="rounded-2xl border bg-workspace p-4">
               <div className="flex items-center justify-between"><div><p className="text-xs font-medium text-brand">角色</p><h2 className="mt-1 font-semibold">人物卡</h2></div><div className="flex items-center gap-2"><button type="button" disabled={busy || !data?.roles.length} onClick={enterChatMode} className="inline-flex items-center gap-1 rounded-lg border border-brand-border bg-brand-soft px-3 py-2 text-sm font-medium text-brand disabled:opacity-50"><MessageCircle className="size-4" />聊天</button><button type="button" disabled={busy} onClick={() => { setNewRole(""); setError(""); setCreateRoleDialog(true); }} className="inline-flex items-center gap-1 rounded-lg bg-brand px-3 py-2 text-sm font-medium text-white disabled:opacity-50"><Plus className="size-4" />新建</button></div></div>
-              {!data?.roles.length ? <p className="py-12 text-center text-sm text-muted-foreground">还没有角色卡，点击右上角“新建”。</p> : <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{data.roles.map((item) => <article key={item.id} className={`rounded-xl border p-3 ${selectedRole === item.id ? "border-brand-border bg-brand-soft" : "bg-surface"}`}><button type="button" onClick={() => setSelectedRole(item.id)} className="w-full text-left"><p className="truncate font-medium">{item.name}</p><p className="mt-1 truncate text-xs text-muted-foreground">别名：{item.aliases.length ? item.aliases.join("、") : "未设置"}</p><p className="mt-1 text-xs text-muted-foreground">角色卡素材已关联后可更新</p></button><div className="mt-3 flex items-center gap-1 border-t pt-2"><button type="button" title="管理关联素材集" onClick={() => { setMaterialRole(item); setMaterialSetIds(item.materialSetIds || []); }} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-hover hover:text-brand"><Plus className="size-4" />素材集</button><button type="button" title="编辑角色" onClick={() => setEditingRole({ ...item, aliases: [...item.aliases], dialogueExamples: [...item.dialogueExamples] })} className="rounded-md p-1.5 text-muted-foreground hover:bg-hover hover:text-brand"><Pencil className="size-4" /></button><button type="button" title="删除角色" onClick={() => { setSelectedRole(item.id); setTimeout(() => void deleteRole(), 0); }} className="rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"><Trash2 className="size-4" /></button></div>{(item.materialDirty || item.materialUpdateStatus === "failed" || item.materialUpdateStatus === "queued" || item.materialUpdateStatus === "running") && <div className="mt-2 border-t pt-2">{item.materialUpdateStatus === "queued" || item.materialUpdateStatus === "running" ? <p className="text-xs font-medium text-brand">更新中…</p> : <button type="button" disabled={busy} onClick={() => void refreshRole(item)} className="text-xs font-medium text-brand hover:underline">{item.materialUpdateStatus === "failed" ? "重新更新角色" : "素材集已变更，更新角色"}</button>}{item.materialUpdateStatus === "failed" && item.materialUpdateError && <p className="mt-1 line-clamp-2 text-xs text-destructive">{item.materialUpdateError}</p>}</div>}</article>)}</div>}
+              {!data?.roles.length ? <p className="py-12 text-center text-sm text-muted-foreground">还没有角色卡，点击右上角“新建”。</p> : <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{data.roles.map((item) => <article key={item.id} className={`rounded-xl border p-3 ${selectedRole === item.id ? "border-brand-border bg-brand-soft" : "bg-surface"}`}><button type="button" onClick={() => setSelectedRole(item.id)} className="w-full text-left"><div className="flex items-center gap-2"><p className="truncate font-medium">{item.name}</p>{item.isPreset && <span className="shrink-0 rounded-full bg-brand-soft px-2 py-0.5 text-[10px] font-medium text-brand">预置</span>}</div><p className="mt-1 truncate text-xs text-muted-foreground">别名：{item.aliases.length ? item.aliases.join("、") : "未设置"}</p><p className="mt-1 text-xs text-muted-foreground">{item.isPreset ? "系统角色，不可修改或关联素材集" : "角色卡素材已关联后可更新"}</p></button><div className="mt-3 flex items-center gap-1 border-t pt-2"><button type="button" title={`与${item.name}聊天`} aria-label={`与${item.name}聊天`} onClick={() => openRoleChatFromCard(item)} className="rounded-md p-1.5 text-brand hover:bg-brand-soft"><MessageCircle className="size-4" /></button><button type="button" title="管理表情包" onClick={() => { setStickerRole(item); setStickerCategory("卖萌"); }} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-hover hover:text-brand"><ImagePlus className="size-4" />表情包</button>{!item.isPreset && <><button type="button" title="管理关联素材集" onClick={() => { setMaterialRole(item); setMaterialSetIds(item.materialSetIds || []); }} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-hover hover:text-brand"><Plus className="size-4" />素材集</button><button type="button" title="编辑角色" onClick={() => setEditingRole({ ...item, aliases: [...item.aliases], dialogueExamples: [...item.dialogueExamples] })} className="rounded-md p-1.5 text-muted-foreground hover:bg-hover hover:text-brand"><Pencil className="size-4" /></button><button type="button" title="删除角色" onClick={() => { setSelectedRole(item.id); setTimeout(() => void deleteRole(), 0); }} className="rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"><Trash2 className="size-4" /></button></>}</div>{!item.isPreset && (item.materialDirty || item.materialUpdateStatus === "failed" || item.materialUpdateStatus === "queued" || item.materialUpdateStatus === "running") && <div className="mt-2 border-t pt-2">{item.materialUpdateStatus === "queued" || item.materialUpdateStatus === "running" ? <p className="text-xs font-medium text-brand">更新中…</p> : <button type="button" disabled={busy} onClick={() => void refreshRole(item)} className="text-xs font-medium text-brand hover:underline">{item.materialUpdateStatus === "failed" ? "重新更新角色" : "素材集已变更，更新角色"}</button>}{item.materialUpdateStatus === "failed" && item.materialUpdateError && <p className="mt-1 line-clamp-2 text-xs text-destructive">{item.materialUpdateError}</p>}</div>}</article>)}</div>}
             </section>}
           </aside>}
         </div>

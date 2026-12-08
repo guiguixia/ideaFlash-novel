@@ -228,3 +228,10 @@ def run_schema_migrations():
             }.items():
                 if name not in columns:connection.exec_driver_sql(f"ALTER TABLE work_roles ADD COLUMN {name} {definition}")
             connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (24, CURRENT_TIMESTAMP)")
+        preset_roles=connection.exec_driver_sql("SELECT 1 FROM app_schema_migrations WHERE version = 25").first()
+        if not preset_roles:
+            columns={column["name"] for column in inspect(engine).get_columns("work_roles")}
+            if "is_preset" not in columns:
+                connection.exec_driver_sql("ALTER TABLE work_roles ADD COLUMN is_preset BOOLEAN NOT NULL DEFAULT 0")
+            connection.exec_driver_sql("UPDATE work_roles SET is_preset = 1 WHERE name = '五条悟' AND source_kind = 'material'")
+            connection.exec_driver_sql("INSERT INTO app_schema_migrations (version, applied_at) VALUES (25, CURRENT_TIMESTAMP)")
